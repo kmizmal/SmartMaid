@@ -21,6 +21,23 @@ base {
 //       -Ploader_version=0.19.5 -Ploom_version=1.18.4 -Pfabric_api_version=0.161.0+26.3
 // 详见 SmartMaid/DESIGN_MULTIVERSION.md
 // ============================================================
+def loaderMinimum = project.property('fabric_loader_min_version').toString()
+def loaderVersion = (project.findProperty('loader_version') ?: loaderMinimum).toString()
+// Release builds use stable Loader versions. Compare numeric components, not strings.
+def loaderNumber = { String value ->
+    if (!(value ==~ /[0-9]+\.[0-9]+\.[0-9]+/)) {
+        throw new GradleException("Fabric Loader must be a stable x.y.z version: ${value}")
+    }
+    value.tokenize('.').collect { it.toBigInteger() }
+}
+def actualLoader = loaderNumber(loaderVersion)
+def minimumLoader = loaderNumber(loaderMinimum)
+def firstDifference = (0..2).find { actualLoader[it] != minimumLoader[it] }
+if (firstDifference != null && actualLoader[firstDifference] < minimumLoader[firstDifference]) {
+    throw new GradleException("Fabric Loader ${loaderVersion} is below the required ${loaderMinimum}")
+}
+def loaderRange = ">=${loaderMinimum}"
+
 def mcSeries = (project.findProperty('mc_series') ?: '26.2').toString()
 def mcRange = (project.findProperty('minecraft_range') ?: "~${mcSeries}").toString()
 def fapiRange = (project.findProperty('fabric_api_range')
@@ -62,7 +79,7 @@ dependencies {
     implementation "org.jetbrains.kotlin:kotlin-stdlib:${project.kotlin_version}"
     implementation "net.fabricmc:fabric-language-kotlin:${project.fabric_kotlin_version}"
     minecraft "com.mojang:minecraft:${project.minecraft_version}"
-    implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+    implementation "net.fabricmc:fabric-loader:${loaderVersion}"
     implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
     // Player Animation Library：女仆动画引擎（HumanoidAnimationController 不依赖 Avatar，可直接用于女仆）。
     // 随模组打包进游戏（jar-in-jar，无需单独安装）；表达式引擎由 PAL 内嵌提供。
@@ -77,6 +94,7 @@ dependencies {
 }
 
 processResources {
+    inputs.property "fabric_loader_range", loaderRange
     inputs.property "fabric_kotlin_range", ">=${project.fabric_kotlin_version}"
     inputs.property "version", project.version
     inputs.property "minecraft_range", mcRange
@@ -86,7 +104,8 @@ processResources {
     filesMatching("fabric.mod.json") {
         // 每个版本产出的 jar 只声明它**真正支持**的那个版本范围（禁止宽范围通吃，
         // 理由见 DESIGN_MULTIVERSION.md §4.3）
-        expand "fabric_kotlin_range": ">=${project.fabric_kotlin_version}",
+        expand "fabric_loader_range": loaderRange,
+               "fabric_kotlin_range": ">=${project.fabric_kotlin_version}",
                "version": project.version,
                "minecraft_range": mcRange,
                "fabric_api_range": fapiRange,

@@ -57,7 +57,7 @@ Task 5 static checks completed on 2026-11-23. The migration is not marked as unc
 | Minecraft 26.3 | 26.3 | Verified through quoted Gradle `-P` overrides |
 | Fabric API 26.2 | 0.161.0+26.2 | Verified by 26.2 build |
 | Fabric API 26.3 | 0.161.0+26.3 | Verified by 26.3 build |
-| Fabric Loader 26.2 | 0.19.3 | Repository configuration |
+| Fabric Loader 26.2 | 0.19.5 | Build default and published minimum |
 | Fabric Loader 26.3 | 0.19.5 | Verified by 26.3 build |
 | Fabric Loom 26.2 | 1.17.21 | Verified by 26.2 build |
 | Fabric Loom 26.3 | 1.18.4 | Verified by quoted 26.3 build |

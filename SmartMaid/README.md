@@ -119,7 +119,7 @@ SmartMaid 是**桌面宠物 DeskPet 的 Minecraft 侧搭档**——女仆的 AI 
 | 项 | 26.2 线 | 26.3 线 |
 |---|---|---|
 | Minecraft | 26.2（`~26.2`） | 26.3（`~26.3`） |
-| 加载器 | 元数据 >= 0.18.4；构建配置 0.19.3 | 元数据 >= 0.18.4；构建配置 0.19.5 |
+| Fabric Loader | `0.19.5+`（构建默认 `0.19.5`） | `0.19.5+`（构建默认 `0.19.5`） |
 | 前置 | Fabric API `0.161.0+26.2` | Fabric API `0.161.0+26.3` |
 | 内置动画库 | Player Animation Library `1.2.6` | Player Animation Library `1.2.7` |
 | Java | >= 25（JDK 25 构建） | >= 25（JDK 25 构建） |
