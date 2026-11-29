@@ -43,6 +43,8 @@ object MaidDataManager {
 
     private inline fun <T> snapshotStep(stage: String, action: () -> T): T = try {
         action()
+    } catch (e: SummonFailure) {
+        throw e
     } catch (e: Exception) {
         throw SummonFailure(stage, e)
     }
@@ -56,12 +58,19 @@ object MaidDataManager {
         val prepared = snapshotStep("写入") { MaidDataFiles.stageSummon(plan) }
         try {
             prepared.copyFailure?.let { SmartMaid.LOGGER.warn("女仆存档复制失败，仅读取原存档 {}", plan.source, it) }
-            snapshotStep("读取") { prepared.readPath?.let { load(maid, MaidDataFiles.readSnapshot(it)) } }
-            maid.suppressSummonRemovalSave = true
             val committed = snapshotStep("写入") {
-                MaidDataFiles.finishSummon(insert, rollback = { maid.discard() }) {
-                    MaidDataFiles.publishSummon(owner, maid.uuid, prepared, write = { writeSnapshot(maid, it) })
-                }
+                MaidDataFiles.summonTransaction(
+                    prepared,
+                    read = { path -> snapshotStep("读取") { load(maid, MaidDataFiles.readSnapshot(path)) } },
+                    insert = {
+                        maid.suppressSummonRemovalSave = true
+                        insert()
+                    },
+                    rollback = { maid.discard() },
+                    commit = {
+                        MaidDataFiles.publishSummon(owner, maid.uuid, prepared, write = { writeSnapshot(maid, it) })
+                    }
+                )
             }
             if (!committed) return false
             maid.suppressSummonRemovalSave = false
@@ -116,7 +125,7 @@ object MaidDataManager {
         }
         tag.put("inventory", invList)
         val tasksTag = CompoundTag(); maid.maidTaskManager.saveToTag(tasksTag); tag.put("tasks", tasksTag)
-        MaidDataFiles.replaceFile(file) { NbtIo.writeCompressed(tag, it) }
+        MaidDataFiles.replaceValidatedSnapshot(file) { NbtIo.writeCompressed(tag, it) }
     }
 
     private fun load(maid: SmartMaidEntity, tag: CompoundTag) {

@@ -26,15 +26,16 @@ class VerifyBuildArtifactsTest(unittest.TestCase):
         self.make_binary()
         self.make_xml()
 
-    def make_binary(self, minecraft='~26.2', *, fabric_api='>=0.161.0+26.2', pal='>=1.2.6'):
-        with ZipFile(self.binary, 'w') as jar:
-            jar.writestr('fabric.mod.json', json.dumps({
-                'id': 'smartmaid', 'version': '0.1.3', 'depends': {
+    def make_binary(self, minecraft='~26.2', *, fabric_api='>=0.161.0+26.2', pal='>=1.2.6', description='A test mod'):
+        metadata = {
+            'id': 'smartmaid', 'version': '0.1.3', 'description': description, 'depends': {
                     'minecraft': minecraft, 'fabricloader': '>=0.19.5', 'java': '>=25',
                     'fabric-api': fabric_api, 'player_animation_library': pal,
                     'fabric-language-kotlin': '>=1.14.2+kotlin.2.4.21',
                 },
-            }))
+        }
+        with ZipFile(self.binary, 'w') as jar:
+            jar.writestr('fabric.mod.json', json.dumps(metadata))
 
     def make_xml(self, status='', *, tests=1, case=True):
         counters = {item: int(status == node) for item, node in (
@@ -48,6 +49,19 @@ class VerifyBuildArtifactsTest(unittest.TestCase):
         return subprocess.run([
             sys.executable, str(Path(__file__).with_name('verify_build_artifacts.py')),
             series, '--build-dir', str(self.root), '--checksum-file', str(self.checksums),
+            '--min-suites', '1', '--min-tests', '1', '--required-suite', 'ExampleTest',
+        ], check=False, capture_output=True, text=True)
+
+    def run_verifier_without_suite_override(self):
+        return subprocess.run([
+            sys.executable, str(Path(__file__).with_name('verify_build_artifacts.py')),
+            '26.2', '--build-dir', str(self.root), '--min-suites', '1', '--min-tests', '1',
+        ], check=False, capture_output=True, text=True)
+
+    def run_default_verifier(self):
+        return subprocess.run([
+            sys.executable, str(Path(__file__).with_name('verify_build_artifacts.py')),
+            '26.2', '--build-dir', str(self.root), '--required-suite', 'ExampleTest',
         ], check=False, capture_output=True, text=True)
 
     def test_accepts_build_and_records_counts_cases_and_checksums(self):
@@ -75,6 +89,22 @@ class VerifyBuildArtifactsTest(unittest.TestCase):
         result = self.run_verifier()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('minecraft', result.stderr)
+
+    def test_rejects_a_single_report_without_the_normal_suite_floor(self):
+        result = self.run_default_verifier()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('coverage too small', result.stderr)
+
+    def test_rejects_when_any_required_regression_suite_is_missing(self):
+        result = self.run_verifier_without_suite_override()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('required junit suites missing', result.stderr.lower())
+
+    def test_rejects_unresolved_placeholder_anywhere_in_metadata(self):
+        self.make_binary(description='${unexpanded_description}')
+        result = self.run_verifier()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('unresolved placeholder', result.stderr.lower())
 
     def test_rejects_missing_empty_inconsistent_or_nonpassing_xml(self):
         self.xml.unlink()

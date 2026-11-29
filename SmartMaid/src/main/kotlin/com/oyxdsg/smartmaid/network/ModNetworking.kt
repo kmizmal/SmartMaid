@@ -1,13 +1,13 @@
 package com.oyxdsg.smartmaid.network
 
 import com.google.gson.JsonObject
-import com.google.gson.JsonParser
 import com.oyxdsg.smartmaid.SmartMaid
 import com.oyxdsg.smartmaid.data.MaidDataManager
 import com.oyxdsg.smartmaid.data.MaidSettings
 import com.oyxdsg.smartmaid.entity.SmartMaidEntity
 import com.oyxdsg.smartmaid.entity.ai.MaidDebug
 import com.oyxdsg.smartmaid.entity.ai.bridge.MaidAIBridge
+import com.oyxdsg.smartmaid.entity.ai.bridge.MaidBridgeInput
 import com.oyxdsg.smartmaid.entity.ai.bridge.MaidCommandResult
 import com.oyxdsg.smartmaid.entity.ai.bridge.MaidWsClient
 import com.oyxdsg.smartmaid.gui.MaidInventoryMenuProvider
@@ -18,6 +18,7 @@ import net.minecraft.network.chat.Component
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.server.level.ServerPlayer
 import net.minecraft.world.level.Level
+import java.util.UUID
 
 /**
  * 网络注册：女仆 GUI 动作包（C2S）+ 服务端接收处理。
@@ -111,11 +112,17 @@ class ModNetworking private constructor() {
                     }
                     val maid = findOwnerMaid(level, player) ?: return@menuAction
                     val json = if (decision.isQueue) {
-                        // 菜单下发新任务：主人显式（P2）→ 插队首
+                        // 菜单下发新任务：主人显式（P2）→ 插队首；每次动作使用唯一 id，避免队列项互相覆盖。
+                        val params = parseParams(payload.params)
+                        if (params == null) {
+                            SmartMaid.LOGGER.warn("拒绝菜单 payload: 参数不是 JSON 对象 player={} cmd={}",
+                                player.uuid, payload.cmd.take(32))
+                            return@menuAction
+                        }
                         val req = JsonObject()
-                        req.addProperty("id", "menu")
+                        req.addProperty("id", "menu-" + UUID.randomUUID())
                         req.addProperty("cmd", payload.cmd)
-                        req.add("params", parseParams(payload.params))
+                        req.add("params", params)
                         req.addProperty("queue", true)
                         req.addProperty("priority", "owner")
                         req.toString()
@@ -137,7 +144,7 @@ class ModNetworking private constructor() {
                             }
                         }
                         val req = JsonObject()
-                        req.addProperty("id", "menu")
+                        req.addProperty("id", "menu-" + UUID.randomUUID())
                         req.addProperty("cmd", "queue")
                         req.add("params", params)
                         req.toString()
@@ -161,11 +168,7 @@ class ModNetworking private constructor() {
             }
         }
 
-        private fun parseParams(s: String): JsonObject = try {
-            JsonParser.parseString(s).asJsonObject
-        } catch (_: Exception) {
-            JsonObject()
-        }
+        internal fun parseParams(s: String): JsonObject? = MaidBridgeInput.parseObject(s)
 
         /** 向玩家发送一次菜单状态快照（S2C）：队列 + 战斗 + 饱食度。 */
         @JvmStatic

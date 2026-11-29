@@ -45,7 +45,8 @@ internal object MaidBridgeInput {
 
     fun formCommand(raw: String, action: (JsonObject) -> MaidCommandResult): MaidCommandResult {
         val request = parseObject(raw) ?: return MaidCommandResult.fail("?", "请求必须是合法 JSON 对象")
-        return invoke(request, string(request.get("id")) ?: "cmd", action)
+        val id = string(request.get("id")) ?: "cmd-${UUID.randomUUID()}"
+        return invoke(request, id, action)
     }
 
     fun wsCommand(msg: JsonObject, action: (String, JsonObject) -> MaidCommandResult): MaidCommandResult? {
@@ -66,7 +67,7 @@ internal object MaidBridgeInput {
         if (envelopeError != null) return correlation?.let { MaidCommandResult.fail(it, envelopeError) }
         val error = commandError(request)
         if (error != null) return correlation?.let { MaidCommandResult.fail(it, error) }
-        val id = correlation ?: "ws-" + System.currentTimeMillis()
+        val id = correlation ?: "ws-${UUID.randomUUID()}"
         if (!request.has("id")) request.addProperty("id", id)
         return runCommand(id) { action(requireNotNull(select), request) }
     }
@@ -99,6 +100,8 @@ internal object MaidBridgeInput {
         if (raw != null && !raw.isJsonObject) return "params 必须是对象"
         return parameterError(cmd, raw?.asJsonObject ?: JsonObject())
     }
+
+    internal fun validateCommandParameters(cmd: String, p: JsonObject): String? = parameterError(cmd, p)
 
     private fun parameterError(cmd: String, p: JsonObject): String? {
         fun optional(key: String, check: (JsonElement) -> Boolean): String? =
@@ -151,7 +154,7 @@ internal object MaidBridgeInput {
 
     private fun position(value: JsonElement?): Boolean {
         val array = value?.takeIf { it.isJsonArray }?.asJsonArray ?: return false
-        return array.size() >= 3 && (0..2).all { i ->
+        return array.size() == 3 && (0..2).all { i ->
             val coordinate = array.get(i)
             val text = string(coordinate)
             if (text != null) {

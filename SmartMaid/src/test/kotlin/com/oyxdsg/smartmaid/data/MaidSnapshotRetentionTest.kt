@@ -1,5 +1,8 @@
 package com.oyxdsg.smartmaid.data
 
+import net.minecraft.nbt.CompoundTag
+import net.minecraft.nbt.ListTag
+import net.minecraft.nbt.NbtIo
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
@@ -74,9 +77,11 @@ class MaidSnapshotRetentionTest {
         MaidDataFiles.stageSummon(plan) { _, _ -> throw IOException("injected copy failure") }.use { prepared ->
             assertEquals("original", Files.readString(prepared.readPath!!))
             assertFalse(Files.exists(snapshot(new)))
-            MaidDataFiles.publishSummon(owner, new, prepared, write = { Files.writeString(it, "fresh bytes") })
+            MaidDataFiles.publishSummon(owner, new, prepared, write = { path ->
+                NbtIo.writeCompressed(fixture("fresh bytes"), path)
+            })
         }
-        assertEquals("fresh bytes", Files.readString(snapshot(new)))
+        assertEquals("fresh bytes", MaidDataFiles.readSnapshot(snapshot(new)).getStringOr("fixture", ""))
         assertEquals("original", Files.readString(snapshot(original)))
         assertEquals(new.toString(), Files.readString(pointer))
     }
@@ -300,6 +305,12 @@ class MaidSnapshotRetentionTest {
     private fun snapshot(id: UUID): Path = dir.resolve("$owner-$id.dat")
 
     private fun putSnapshot(index: Int, contents: String): UUID = maidId(index).also { Files.writeString(snapshot(it), contents) }
+
+    private fun fixture(contents: String) = CompoundTag().apply {
+        putString("fixture", contents)
+        put("equipment", ListTag())
+        put("inventory", ListTag())
+    }
 
     private fun fileNames(): Set<Path> = Files.list(dir).use { files -> files.map { it.fileName }.toList().toSet() }
 

@@ -7,6 +7,7 @@ import com.google.gson.JsonPrimitive
 import com.oyxdsg.smartmaid.entity.SmartMaidEntity
 import com.oyxdsg.smartmaid.entity.ai.MaidDebug
 import com.oyxdsg.smartmaid.entity.ai.bridge.MaidAIBridge
+import com.oyxdsg.smartmaid.entity.ai.bridge.MaidBridgeInput
 import com.oyxdsg.smartmaid.entity.ai.maidtask.MaidAITask
 import com.oyxdsg.smartmaid.entity.ai.structure.HarvestTask
 import com.oyxdsg.smartmaid.entity.ai.structure.OreStructure
@@ -331,6 +332,10 @@ open class ScriptTask(script: JsonObject) : MaidAITask("script") {
             this.lastSubError = "脚本不允许嵌套 script"
             return null
         }
+        validateResolvedParams(cmd, params)?.let {
+            this.lastSubError = it
+            return null
+        }
         val err = StringBuilder()
         val task: MaidAITask? = MaidAIBridge.buildTask(maid, cmd, params, err)
         if (task == null) {
@@ -365,6 +370,14 @@ open class ScriptTask(script: JsonObject) : MaidAITask("script") {
 
     /** 持续型：不因 MaidTaskManager 的 60s 上限被截断，总时长由脚本内部护栏控制。 */
     override fun isContinuous(): Boolean = true
+
+    override fun onSuspend() {
+        this.current?.onSuspend()
+    }
+
+    override fun onSuspend(maid: SmartMaidEntity?) {
+        this.current?.onSuspend(maid)
+    }
 
     override fun isDone(): Boolean = this.done || this.cancelled
 
@@ -461,6 +474,9 @@ open class ScriptTask(script: JsonObject) : MaidAITask("script") {
         private const val MAX_DEPTH = 64
         private const val MAX_WORK_PER_TICK = 8
         private val CHILD_STEP_KEYS = listOf("steps", "then", "else")
+
+        internal fun validateResolvedParams(cmd: String, params: JsonObject): String? =
+            MaidBridgeInput.validateCommandParameters(cmd, params)
 
         @JvmStatic
         fun validate(script: JsonObject): String? {

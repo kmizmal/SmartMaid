@@ -14,6 +14,8 @@ import com.oyxdsg.smartmaid.entity.ai.maidtask.QueuedTask.State
 import net.minecraft.core.BlockPos
 import net.minecraft.nbt.CompoundTag
 import net.minecraft.nbt.ListTag
+import java.util.Collections
+import java.util.IdentityHashMap
 import kotlin.math.max
 
 /**
@@ -44,6 +46,12 @@ open class MaidTaskManager internal constructor(
     private val runtimeTasks = HashMap<String, MaidAITask>()
     /** 已经 start 过的项 id（恢复时避免重复 start，直接接着 tick）。 */
     private val startedIds = HashSet<String>()
+    /** Entries being finalized must not be re-paused/promoted from task callbacks. */
+    private val completing = Collections.newSetFromMap(IdentityHashMap<QueuedTask, Boolean>())
+    /** Runtime IDs whose task has already suspended and released active controls. */
+    private val suspendedIds = HashSet<String>()
+    /** Entries restored directly into the current slot still need the ordinary start/restore path. */
+    private val pendingActivationIds = HashSet<String>()
     /** 时间窗去重：mutexKey → 最近一次入队的 tick（§8.4）。 */
     private val recentKeys = HashMap<String, Long>()
 
@@ -69,6 +77,7 @@ open class MaidTaskManager internal constructor(
         if (this.runtimeTasks[id] == null || (driver == null && id !in this.startedIds)) return null
         if (this.maid?.let { it.isCombatActive() || it.isOrderedToSit || !it.isAlive } == true) return null
         val previous = this.queue.current()
+        if (previous != null && previous in this.completing) return null
         if (previous != null && !isolateTask(this.runtimeTasks[previous.id()], previous) {
                 pauseCurrent(PauseReason.PREEMPTED, degrade = true)
             }) return null
@@ -96,26 +105,36 @@ open class MaidTaskManager internal constructor(
             MaidDebug.log("任务被拒(战斗中): " + task.taskId())
             return false
         }
-        cancelCurrent()
-        if (task == null) {
-            return true
-        }
-        val m = this.maid ?: return false
-        if (!task.canStart(m)) {
-            MaidDebug.log("任务被拒: " + task.taskId())
+        // The current item is outside the pending SHORT capacity. Reject before cancelling it.
+        if (task != null && this.queue.shortSize() >= MaidTaskQueue.SHORT_CAPACITY) {
+            MaidDebug.log("即时任务被拒(短期队列已满): " + task.taskId())
             return false
         }
-        val id = "solo-" + (++this.soloSeq)
+        if (task != null && this.driver == null) return false
+        cancelCurrent()
+        if (task == null) {
+            this.ticks = 0
+            return true
+        }
+        val id = allocateSoloId()
         val qt = QueuedTask(id, QueueKind.SHORT, task.taskId(), JsonObject())
         qt.enqueuedAtTick = this.gameTick
-        this.queue.enqueue(qt, true)
+        if (!this.queue.enqueue(qt, true)) return false
         this.runtimeTasks[id] = task
-        this.queue.startNext(this.gameTick)
-        this.ticks = 0
-        task.start(m)
-        this.startedIds.add(id)
-        MaidDebug.log("任务开始: " + task.taskId())
-        return true
+        val selected = this.queue.startNext(this.gameTick)
+        if (selected !== qt) {
+            stopEntries(listOf(qt))
+            return false
+        }
+        return startSelected(qt, countFailure = false)
+    }
+
+    /** Generated immediate-task IDs share the same namespace as queued/restored IDs. */
+    internal fun allocateSoloId(): String {
+        while (true) {
+            val id = "solo-" + (++this.soloSeq)
+            if (allQueued().none { it.id() == id }) return id
+        }
     }
 
     /** 入队一个任务（不带来源信息的便捷重载）。 */
@@ -138,6 +157,14 @@ open class MaidTaskManager internal constructor(
     ): EnqueueResult {
         if (task == null) {
             return EnqueueResult.rejected("invalid", null, "任务为空")
+        }
+        if (id.isBlank()) {
+            return EnqueueResult.rejected("invalid", null, "任务 id 为空")
+        }
+        // Queue/runtime maps are keyed by id. Rejecting duplicates here keeps stop/remove/tick from
+        // detaching a different entry that happens to share the same source id (e.g. legacy menu).
+        if (allQueued().any { it.id() == id }) {
+            return EnqueueResult.rejected("duplicate_id", id, "任务 id 已存在")
         }
         val base: BlockPos? = this.maid?.blockPosition()
         val key = TaskMutex.key(cmd, params, base)
@@ -239,13 +266,7 @@ open class MaidTaskManager internal constructor(
         if (kind == QueueKind.SHORT) this.queue.shortItems() else this.queue.longItems()
 
     /** 暂停当前项（USER 原因）并回队首（协议 op:pauseCurrent）。 */
-    open fun pauseCurrent(): Boolean {
-        if (this.queue.current() == null) {
-            return false
-        }
-        pauseCurrent(PauseReason.USER)
-        return true
-    }
+    open fun pauseCurrent(): Boolean = pauseCurrent(PauseReason.USER)
 
     /** 调整任务在长期/短期队列之间（协议 op:setLongTerm）；仅对排队项有效。 */
     open fun setLongTerm(id: String?, longTerm: Boolean): Boolean {
@@ -281,7 +302,9 @@ open class MaidTaskManager internal constructor(
             if (!detached) return@mapNotNull null
             val task = this.runtimeTasks.remove(entry.id())
             val started = this.startedIds.remove(entry.id())
-            entry to task.takeIf { started }
+            val suspended = this.suspendedIds.remove(entry.id())
+            this.pendingActivationIds.remove(entry.id())
+            entry to task.takeIf { started && !suspended }
         }
         for ((entry, task) in removed) stopSafely(task, entry)
         return removed.size
@@ -337,21 +360,24 @@ open class MaidTaskManager internal constructor(
     }
 
     /** 暂停当前项并回队首（对象保留，不 forceStop、不丢引用）—— 战斗打断用（§五.2 / §六.1）。 */
-    private fun pauseCurrent(reason: PauseReason, degrade: Boolean = false) {
-        val cur = this.queue.current() ?: return
+    private fun pauseCurrent(reason: PauseReason, degrade: Boolean = false): Boolean {
+        val cur = this.queue.current() ?: return false
+        if (cur in this.completing) return false
         val task = this.runtimeTasks[cur.id()]
         if (task != null) {
-            task.onSuspend() // 释放外部资源（如熔炉租约），恢复时重新获取
-            if (this.queue.current() !== cur) return
+            task.onSuspend(this.maid) // 释放外部资源（如熔炉租约）和实体控制，恢复时重新获取
+            if (this.queue.current() !== cur) return false
             if (task is Resumable) {
                 val saved = task.saveState()
-                if (this.queue.current() !== cur) return
+                if (this.queue.current() !== cur) return false
                 cur.progress = saved // 参数级快照（§6.2，供持久化/回溯）
             }
         }
         MaidDebug.log("任务暂停($reason): " + cur.cmd())
         this.ticks = 0
-        this.queue.pauseCurrent(reason, degrade)
+        val paused = this.queue.pauseCurrent(reason, degrade)
+        if (paused) this.suspendedIds.add(cur.id())
+        return paused
     }
 
     /** 资源阻塞：暂停 + 移到本队列队尾（不占队头，让能跑的项先跑，§8.8b）。 */
@@ -388,6 +414,10 @@ open class MaidTaskManager internal constructor(
             startNextLoop()
         }
         val cur = this.queue.current() ?: return
+        if (cur.id() in this.pendingActivationIds && !startSelected(cur)) {
+            if (this.queue.current() == null) startNextLoop()
+            return
+        }
         val task = this.runtimeTasks[cur.id()]
         if (task == null) {
             MaidDebug.log("运行时任务缺失，跳过: " + cur.cmd())
@@ -435,35 +465,40 @@ open class MaidTaskManager internal constructor(
     }
 
     internal fun completeCurrent(task: MaidAITask, cur: QueuedTask, end: State, result: String) {
-        if (this.queue.current() !== cur || this.runtimeTasks[cur.id()] !== task) return
-        // Detach before forceStop so a reentrant cancel cannot stop the same runtime twice.
-        forgetRuntime(cur)
-        val stopped = stopSafely(task, cur)
-        if (this.queue.current() !== cur) return
-        var finalState = end
-        var finalResult = result
-        if (!stopped) {
-            finalState = State.FAILED
-            finalResult = "任务停止失败"
-        } else if (end == State.DONE && cur.queue() == QueueKind.LONG) {
-            val replacement = try {
-                cur.rebuild?.invoke(cur.params())
-            } catch (cause: Throwable) {
-                if (cause is VirtualMachineError || cause is ThreadDeath) throw cause
-                SmartMaid.LOGGER.error("女仆长期任务重建异常: cmd={} id={}", cur.cmd(), cur.id(), cause)
-                null
-            }
+        if (this.queue.current() !== cur || this.runtimeTasks[cur.id()] !== task || !this.completing.add(cur)) return
+        try {
+            // Detach before forceStop so a reentrant cancel cannot stop the same runtime twice.
+            // The completing guard prevents callbacks from moving this entry back to a paused queue.
+            forgetRuntime(cur)
+            val stopped = stopSafely(task, cur)
             if (this.queue.current() !== cur) return
-            if (replacement == null || replacement === task) {
+            var finalState = end
+            var finalResult = result
+            if (!stopped) {
                 finalState = State.FAILED
-                finalResult = "长期任务无法重建"
-            } else {
-                cur.progress = null
-                this.runtimeTasks[cur.id()] = replacement
+                finalResult = "任务停止失败"
+            } else if (end == State.DONE && cur.queue() == QueueKind.LONG) {
+                val replacement = try {
+                    cur.rebuild?.invoke(cur.params())
+                } catch (cause: Throwable) {
+                    if (cause is VirtualMachineError || cause is ThreadDeath) throw cause
+                    SmartMaid.LOGGER.error("女仆长期任务重建异常: cmd={} id={}", cur.cmd(), cur.id(), cause)
+                    null
+                }
+                if (this.queue.current() !== cur) return
+                if (replacement == null || replacement === task) {
+                    finalState = State.FAILED
+                    finalResult = "长期任务无法重建"
+                } else {
+                    cur.progress = null
+                    this.runtimeTasks[cur.id()] = replacement
+                }
             }
+            this.queue.finishCurrent(finalState, finalResult)
+            if (finalState == State.FAILED) noteFail(cur.queue()) else noteSuccess(cur.queue())
+        } finally {
+            this.completing.remove(cur)
         }
-        this.queue.finishCurrent(finalState, finalResult)
-        if (finalState == State.FAILED) noteFail(cur.queue()) else noteSuccess(cur.queue())
     }
 
     internal fun hasRuntimeTask(id: String): Boolean = this.runtimeTasks.containsKey(id)
@@ -494,6 +529,8 @@ open class MaidTaskManager internal constructor(
     private fun forgetRuntime(cur: QueuedTask) {
         this.runtimeTasks.remove(cur.id())
         this.startedIds.remove(cur.id())
+        this.suspendedIds.remove(cur.id())
+        this.pendingActivationIds.remove(cur.id())
         this.ticks = 0
         this.lastToken = null
         this.noProgressTicks = 0
@@ -524,6 +561,8 @@ open class MaidTaskManager internal constructor(
         }
         val task = this.runtimeTasks[id] ?: return skip("运行时任务缺失")
         if (id in this.startedIds) {
+            this.suspendedIds.remove(id)
+            this.pendingActivationIds.remove(id)
             this.ticks = 0
             MaidDebug.log("任务恢复: ${entry.cmd()} (${entry.queue()})")
             return true
@@ -548,6 +587,7 @@ open class MaidTaskManager internal constructor(
                     task.restoreState(progress)
                 }
             } || !stillCurrent()) return false
+        this.pendingActivationIds.remove(id)
         MaidDebug.log("任务开始: ${entry.cmd()} (${entry.queue()})")
         return true
     }
@@ -620,6 +660,8 @@ open class MaidTaskManager internal constructor(
         this.queue.clearAll()
         this.runtimeTasks.clear()
         this.startedIds.clear()
+        this.suspendedIds.clear()
+        this.pendingActivationIds.clear()
         this.recentKeys.clear()
         if (tasks == null || tasks.getIntOr("version", 0) <= 0) {
             return 0
@@ -632,23 +674,38 @@ open class MaidTaskManager internal constructor(
 
     private fun loadList(list: ListTag, kind: QueueKind, factory: TaskFactory): Int {
         var n = 0
+        val capacity = if (kind == QueueKind.LONG) MaidTaskQueue.LONG_CAPACITY else MaidTaskQueue.SHORT_CAPACITY
+        // Saved lists may contain the running entry plus a full pending queue. Recreate the head
+        // as the deferred current item so it does not consume a pending slot on load.
+        val restoreHeadAsCurrent = list.size > capacity && this.queue.current() == null
         for (i in list.indices) {
-            if (addLoaded(list.getCompoundOrEmpty(i), kind, factory)) {
-                n++
-            }
+            if (addLoaded(list.getCompoundOrEmpty(i), kind, factory, restoreHeadAsCurrent && i == 0)) n++
         }
         return n
     }
 
-    private fun addLoaded(it: CompoundTag, kind: QueueKind, factory: TaskFactory): Boolean {
+    private fun addLoaded(it: CompoundTag, kind: QueueKind, factory: TaskFactory, restoreAsCurrent: Boolean): Boolean {
         val cmd = it.getStringOr("cmd", "")
         val params = parseJson(it.getStringOr("params", "{}"))
-        val task = factory.create(this.maid, cmd, params, StringBuilder())
+        val task = try {
+            factory.create(this.maid, cmd, params, StringBuilder())
+        } catch (cause: Throwable) {
+            if (cause is VirtualMachineError || cause is ThreadDeath) throw cause
+            SmartMaid.LOGGER.warn("恢复任务构造异常，跳过该项: cmd={}", cmd, cause)
+            return false
+        }
         if (task == null) {
             MaidDebug.log("恢复任务失败（无法重建）: $cmd")
             return false
         }
-        val id = it.getStringOr("id", "restored-" + (++this.soloSeq))
+        val savedId = it.getStringOr("id", "")
+        val id = if (savedId.isNotBlank() && allQueued().none { queued -> queued.id() == savedId }) {
+            savedId
+        } else {
+            val allocated = allocateSoloId()
+            SmartMaid.LOGGER.warn("恢复任务 id 冲突/缺失，已重映射: cmd={} old={} new={}", cmd, savedId, allocated)
+            allocated
+        }
         val qt = QueuedTask(id, kind, cmd, params)
         qt.rebuild = { currentParams -> factory.create(this.maid, cmd, currentParams, StringBuilder()) }
         qt.displayName = it.getStringOr("name", cmd)
@@ -658,11 +715,14 @@ open class MaidTaskManager internal constructor(
         qt.interruptCount = it.getIntOr("interrupts", 0)
         qt.runAttempts = it.getIntOr("attempts", 0)
         val prog = it.getStringOr("progress", "")
-        if (prog.isNotEmpty()) {
-            qt.progress = parseJson(prog)
-        }
-        if (!this.queue.enqueue(qt, false)) {
-            return false
+        if (prog.isNotEmpty()) qt.progress = parseJson(prog)
+        if (!this.queue.enqueue(qt, false)) return false
+        if (restoreAsCurrent && this.queue.current() == null) {
+            if (!this.queue.activate(qt, this.gameTick)) {
+                this.queue.remove(kind, id)
+                return false
+            }
+            this.pendingActivationIds.add(id)
         }
         this.runtimeTasks[id] = task
         return true

@@ -373,7 +373,8 @@ object MaidAIBridge {
                 if (pos == null) {
                     null
                 } else if (params.has("blocks")) {
-                    BuildTask(parseBlocks(base, params.get("blocks"), err))
+                    val blocks = parseBlocks(base, params.get("blocks"), err)
+                    if (blocks.isEmpty()) null else BuildTask(blocks)
                 } else {
                     BuildTask(stackUp(pos, intParam(params, "height", 1)))
                 }
@@ -586,8 +587,8 @@ object MaidAIBridge {
             return null
         }
         val arr = params.getAsJsonArray(key)
-        if (arr.size() < 3) {
-            err.append("坐标参数需 3 个分量: ").append(key)
+        if (arr.size() != 3) {
+            err.append("坐标参数需恰好 3 个分量: ").append(key)
             return null
         }
         val x = parseCoord(base.x, arr.get(0))
@@ -665,18 +666,24 @@ object MaidAIBridge {
     /** 解析 blocks 列表（build 用）：[[x,y,z],...] */
     private fun parseBlocks(base: BlockPos, blocks: JsonElement, err: StringBuilder): List<BlockPos> {
         val list = ArrayList<BlockPos>()
-        if (blocks.isJsonArray) {
-            for (e in blocks.asJsonArray) {
-                if (e.isJsonArray && e.asJsonArray.size() >= 3) {
-                    val a = e.asJsonArray
-                    val x = parseCoord(base.x, a.get(0))
-                    val y = parseCoord(base.y, a.get(1))
-                    val z = parseCoord(base.z, a.get(2))
-                    if (x != null && y != null && z != null) {
-                        list.add(BlockPos(x, y, z))
-                    }
-                }
+        if (!blocks.isJsonArray) {
+            err.append("blocks 必须是坐标数组")
+            return list
+        }
+        blocks.asJsonArray.forEachIndexed { index, e ->
+            if (!e.isJsonArray || e.asJsonArray.size() != 3) {
+                err.append("blocks 第 ").append(index).append(" 项必须是三个坐标分量")
+                return emptyList()
             }
+            val a = e.asJsonArray
+            val x = parseCoord(base.x, a.get(0))
+            val y = parseCoord(base.y, a.get(1))
+            val z = parseCoord(base.z, a.get(2))
+            if (x == null || y == null || z == null) {
+                err.append("blocks 第 ").append(index).append(" 项坐标无效")
+                return emptyList()
+            }
+            list.add(BlockPos(x, y, z))
         }
         if (list.isEmpty()) {
             err.append("blocks 列表为空或格式无效")

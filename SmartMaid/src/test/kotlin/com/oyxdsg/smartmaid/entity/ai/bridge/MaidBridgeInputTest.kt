@@ -1,10 +1,35 @@
 package com.oyxdsg.smartmaid.entity.ai.bridge
 
 import com.google.gson.JsonParser
+import com.oyxdsg.smartmaid.network.ModNetworking
+import com.oyxdsg.smartmaid.entity.SmartMaidEntity
+import com.oyxdsg.smartmaid.entity.ai.maidtask.MaidAITask
+import com.oyxdsg.smartmaid.entity.ai.script.ScriptTask
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 
 class MaidBridgeInputTest {
+    private class SuspendProbe : MaidAITask("suspend-probe") {
+        var suspends = 0
+        override fun canStart(maid: SmartMaidEntity) = true
+        override fun start(maid: SmartMaidEntity) = Unit
+        override fun tick(maid: SmartMaidEntity) = Unit
+        override fun isDone() = false
+        override fun result() = "ok"
+        override fun onSuspend() { suspends++ }
+    }
+
+    @Test
+    fun `suspending a script propagates to its active subtask`() {
+        val script = ScriptTask(com.google.gson.JsonObject())
+        val subtask = SuspendProbe()
+        val current = ScriptTask::class.java.getDeclaredField("current").apply { isAccessible = true }
+        current.set(script, subtask)
+
+        script.onSuspend()
+
+        assertEquals(1, subtask.suspends)
+    }
     @Test
     fun `invalid form fields do not reach the command handler and later commands still run`() {
         var calls = 0
@@ -21,6 +46,8 @@ class MaidBridgeInputTest {
             """{"id":"form","cmd":"queue","params":{"long_term":1}}""",
             """{"id":"form","cmd":"unrecognized"}""",
             """{"id":"form","cmd":"move","params":{"pos":[1,null,3]}}""",
+            """{"id":"form","cmd":"build","params":{"pos":[0,0,0],"blocks":[[0,0,0],[1,2]]}}""",
+            """{"id":"form","cmd":"move","params":{"pos":[1,2,3,4]}}""",
             """{"id":"form","cmd":"queue","params":{"op":"remove","kind":"other","id":"item"}}""",
             """{"id":"form","cmd":"script","params":{"steps":[false]}}""",
         )) {
@@ -35,6 +62,39 @@ class MaidBridgeInputTest {
         assertTrue(dispatch("""{"id":"form","cmd":"status"}""").get("ok").asBoolean)
         assertTrue(dispatch("""{"id":"form","cmd":"move","params":{"pos":["~","~5","-64"]},"group":null}""").get("ok").asBoolean)
         assertEquals(2, calls)
+    }
+
+    @Test
+    fun `id-less form commands receive distinct correlation ids`() {
+        fun dispatch() = MaidAIBridge.withCommandInput("""{"cmd":"status"}""") { request ->
+            MaidCommandResult.ok(request.get("id").asString, "done", "queried", null)
+        }.id
+
+        assertNotEquals(dispatch(), dispatch())
+    }
+
+    @Test
+    fun `id-less websocket commands receive distinct correlation ids`() {
+        fun dispatch() = MaidBridgeInput.wsCommand(JsonParser.parseString("""{"type":"command","cmd":"status"}""").asJsonObject) { _, request ->
+            MaidCommandResult.ok(request.get("id").asString, "done", "queried", null)
+        }!!.id
+
+        assertNotEquals(dispatch(), dispatch())
+    }
+
+    @Test
+    fun `menu parser rejects malformed JSON rather than normalizing it`() {
+        assertNull(ModNetworking.parseParams("{cmd:'status'}"))
+        assertNull(ModNetworking.parseParams("{\"cmd\":\"status\"} trailing"))
+        assertNotNull(ModNetworking.parseParams("{\"cmd\":\"status\"}"))
+    }
+
+    @Test
+    fun `resolved script step arguments use strict command parameter validation`() {
+        val invalid = com.google.gson.JsonObject().apply { addProperty("defensive", "true") }
+        assertNotNull(MaidBridgeInput.validateCommandParameters("guard", invalid))
+        val valid = com.google.gson.JsonObject().apply { addProperty("defensive", true) }
+        assertNull(MaidBridgeInput.validateCommandParameters("guard", valid))
     }
 
     @Test

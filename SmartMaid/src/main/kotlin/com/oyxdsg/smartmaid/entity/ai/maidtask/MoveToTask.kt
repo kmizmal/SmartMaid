@@ -46,7 +46,11 @@ class MoveToTask(
         }
     }
 
-    override fun forceStop(maid: SmartMaidEntity?) {
+    override fun onSuspend(maid: SmartMaidEntity?) = stopNavigation(maid)
+
+    override fun forceStop(maid: SmartMaidEntity?) = stopNavigation(maid)
+
+    private fun stopNavigation(maid: SmartMaidEntity?) {
         val nav = maid?.navigation ?: return
         if (nav is MaidGroundPathNavigation) {
             nav.stopWithFallback()

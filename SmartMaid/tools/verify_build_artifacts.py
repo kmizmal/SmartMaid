@@ -8,6 +8,29 @@ from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
 
 PAL_FLOORS = {'26.2': '1.2.6', '26.3': '1.2.7'}
+# A single passing report must not make an otherwise empty test run look green.
+default_min_suites = 20
+default_min_tests = 100
+DEFAULT_REQUIRED_SUITES = frozenset({
+    'com.oyxdsg.smartmaid.data.MaidDataFilesTest',
+    'com.oyxdsg.smartmaid.data.MaidSnapshotBudgetTest',
+    'com.oyxdsg.smartmaid.data.MaidSnapshotRetentionTest',
+    'com.oyxdsg.smartmaid.entity.ai.bridge.MaidBridgeInputTest',
+    'com.oyxdsg.smartmaid.entity.ai.maidtask.MaidTaskManagerLifecycleTest',
+    'com.oyxdsg.smartmaid.entity.ai.maidtask.MaidTaskManagerRepeatTest',
+    'com.oyxdsg.smartmaid.network.MaidMenuPolicyTest',
+})
+
+
+def _contains_placeholder(value):
+    if isinstance(value, str):
+        return '${' in value
+    if isinstance(value, dict):
+        return any(_contains_placeholder(key) or _contains_placeholder(item)
+                   for key, item in value.items())
+    if isinstance(value, list):
+        return any(_contains_placeholder(item) for item in value)
+    return False
 
 
 def verify_jars(root, series):
@@ -25,6 +48,8 @@ def verify_jars(root, series):
         if archive.namelist().count('fabric.mod.json') != 1:
             raise ValueError(f'Expected exactly one fabric.mod.json in {binary}')
         metadata = json.loads(archive.read('fabric.mod.json'))
+    if _contains_placeholder(metadata):
+        raise ValueError(f'Unresolved placeholder in fabric.mod.json: {binary}')
     if (not isinstance(metadata, dict) or metadata.get('id') != 'smartmaid'
             or metadata.get('version') != binary.stem.removeprefix('smartmaid-')
             or '${' in binary.name):
@@ -46,12 +71,14 @@ def verify_jars(root, series):
     return jars, {'version': metadata['version'], 'depends': depends}
 
 
-def verify_junit(root):
+def verify_junit(root, min_suites=default_min_suites, min_tests=default_min_tests,
+                 required_suites=DEFAULT_REQUIRED_SUITES):
     directory = root / 'test-results' / 'test'
     files = sorted(directory.glob('TEST-*.xml'))
     if not files:
         raise ValueError(f'No JUnit XML in {directory}')
     cases = []
+    present_suites = set()
     for path in files:
         try:
             suite = ElementTree.parse(path).getroot()
@@ -68,7 +95,15 @@ def verify_junit(root):
             if (not classname or not name
                     or any(case.find(outcome) is not None for outcome in ('failure', 'error', 'skipped'))):
                 raise ValueError(f'Invalid or nonpassing JUnit case in {path}: {classname}#{name}')
+            present_suites.add(classname)
             cases.append(f'{classname}#{name}')
+    missing_suites = sorted(set(required_suites) - present_suites)
+    if missing_suites:
+        raise ValueError(f'Required JUnit suites missing: {missing_suites}')
+    if len(files) < min_suites or len(cases) < min_tests:
+        raise ValueError(
+            f'JUnit coverage too small: {len(files)} suites, {len(cases)} tests; '
+            f'expected at least {min_suites} suites and {min_tests} tests')
     return {'suites': len(files), 'tests': len(cases), 'failures': 0, 'errors': 0,
             'skipped': 0, 'cases': sorted(cases)}
 
@@ -78,10 +113,17 @@ def main():
     parser.add_argument('series', choices=PAL_FLOORS)
     parser.add_argument('--build-dir', type=Path, default=Path('build'))
     parser.add_argument('--checksum-file', type=Path, help='Write SHA-256 sums, with paths relative to --build-dir')
+    parser.add_argument('--min-suites', type=int, default=default_min_suites,
+                        help=f'Minimum distinct JUnit suites (default {default_min_suites})')
+    parser.add_argument('--min-tests', type=int, default=default_min_tests,
+                        help=f'Minimum JUnit cases (default {default_min_tests})')
+    parser.add_argument('--required-suite', action='append', default=None,
+                        help='Override required JUnit testcase classname; may be passed multiple times')
     args = parser.parse_args()
     try:
         jars, metadata = verify_jars(args.build_dir, args.series)
-        tests = verify_junit(args.build_dir)
+        required_suites = DEFAULT_REQUIRED_SUITES if args.required_suite is None else args.required_suite
+        tests = verify_junit(args.build_dir, args.min_suites, args.min_tests, required_suites)
         checksums = {}
         for jar in jars:
             digest = hashlib.sha256()

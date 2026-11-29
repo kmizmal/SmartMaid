@@ -36,17 +36,20 @@ object MaidDataFiles {
 
     internal fun readSnapshot(path: Path, accounter: NbtAccounter = NbtAccounter.create(SNAPSHOT_NBT_BUDGET)): CompoundTag {
         val tag = NbtIo.readCompressed(path, accounter)
-        fun validateRecords(compound: CompoundTag, name: String) {
-            val list = compound.get(name) ?: return
+        fun requireRecords(compound: CompoundTag, name: String): ListTag {
+            val list = compound.get(name) ?: throw IOException("Missing snapshot section: $name")
             if (list !is ListTag || list.any { it !is CompoundTag }) throw IOException("Invalid snapshot section: $name")
+            return list
         }
-        validateRecords(tag, "equipment")
-        validateRecords(tag, "inventory")
+        // Both sections are always written by MaidDataManager.writeSnapshot; a file without them
+        // cannot reconstruct a maid and must fail closed instead of producing an empty entity.
+        requireRecords(tag, "equipment")
+        requireRecords(tag, "inventory")
         val tasks = tag.get("tasks")
         if (tasks != null) {
             if (tasks !is CompoundTag) throw IOException("Invalid snapshot section: tasks")
-            validateRecords(tasks, "longTerm")
-            validateRecords(tasks, "shortTerm")
+            requireRecords(tasks, "longTerm")
+            requireRecords(tasks, "shortTerm")
         }
         return tag
     }
@@ -104,6 +107,18 @@ object MaidDataFiles {
         }
     }
 
+    /** Read/validate the pinned source before any entity insertion, then run the insert/commit transaction. */
+    internal fun summonTransaction(
+        prepared: PreparedSummon,
+        read: (Path) -> Unit,
+        insert: () -> Boolean,
+        rollback: () -> Unit,
+        commit: () -> Unit
+    ): Boolean {
+        prepared.readPath?.let(read)
+        return finishSummon(insert, rollback, commit)
+    }
+
     internal fun finishSummon(insert: () -> Boolean, rollback: () -> Unit, commit: () -> Unit): Boolean {
         try {
             if (insert()) {
@@ -139,6 +154,9 @@ object MaidDataFiles {
                 }
             }
             if (!hasData(candidate)) throw IOException("Cannot publish an empty maid snapshot")
+            // A copied candidate was already read by the summon flow; a freshly written candidate has
+            // not. Read it back under the same bounded account before it can replace history.
+            if (staged == null) readSnapshot(candidate)
             // Same-directory move without REPLACE_EXISTING: an unrelated UUID collision is not ours to delete.
             Files.move(candidate, target)
             installed = true
@@ -223,6 +241,14 @@ object MaidDataFiles {
     fun selectSnapshot(dir: Path, owner: UUID, maidId: UUID) {
         require(hasData(dataFile(dir, owner, maidId))) { "Cannot select an empty maid snapshot" }
         replaceFile(selection(dir, owner), requireAtomic = true) { Files.writeString(it, maidId.toString()) }
+    }
+
+    /** Validate a candidate snapshot under the bounded reader before replacing the selected file. */
+    internal fun replaceValidatedSnapshot(target: Path, write: (Path) -> Unit) {
+        replaceFile(target) { temp ->
+            write(temp)
+            readSnapshot(temp)
+        }
     }
 
     internal inline fun replaceFile(target: Path, requireAtomic: Boolean = false, write: (Path) -> Unit) {

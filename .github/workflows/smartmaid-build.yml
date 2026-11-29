@@ -40,7 +40,7 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           EXPECTED_CHECKOUT_SHA: ${{ github.sha }}
         run: |
-          set -o pipefail
+          set -euo pipefail
           evidence="$RUNNER_TEMP/smartmaid-$MC_SERIES"
           mkdir -p "$evidence"
           {

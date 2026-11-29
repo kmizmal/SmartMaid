@@ -15,5 +15,7 @@ abstract class MaidAITask protected constructor(private val id: String) {
     open fun isBlocked(): Boolean = false
     open fun progressToken(): String? = null
     open fun onSuspend() {}
+    /** Suspension with the owning entity available for tasks that release entity-scoped controls. */
+    open fun onSuspend(maid: SmartMaidEntity?) { onSuspend() }
     open fun forceStop(maid: SmartMaidEntity?) {}
 }

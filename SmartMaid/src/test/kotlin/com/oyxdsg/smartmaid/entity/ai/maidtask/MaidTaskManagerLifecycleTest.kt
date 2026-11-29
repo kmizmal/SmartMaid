@@ -28,6 +28,41 @@ class MaidTaskManagerLifecycleTest {
     }
 
     @Test
+    fun `immediate task rejects a full short queue without cancelling current`() {
+        val manager = MaidTaskManager(null, Driver())
+        val current = Task("current")
+        manager.add(current, QueueKind.LONG)
+        manager.tick()
+        repeat(MaidTaskQueue.SHORT_CAPACITY) { manager.add(Task("queued-$it"), QueueKind.SHORT) }
+
+        assertFalse(manager.setTask(Task("immediate")))
+
+        assertSame(current, manager.currentTask())
+        assertEquals(0, current.stops)
+        assertEquals(MaidTaskQueue.SHORT_CAPACITY, manager.queue().shortSize())
+    }
+
+    @Test
+    fun `stopping a resumed but not reactivated paused runtime does not force stop it`() {
+        val manager = MaidTaskManager(null, Driver())
+        val paused = Task("paused")
+        val runner = Task("runner")
+        manager.add(paused, QueueKind.LONG)
+        manager.add(runner, QueueKind.LONG)
+        manager.tick()
+        assertSame(paused, manager.currentTask())
+        assertTrue(manager.pauseCurrent())
+        assertNotNull(manager.promoteTask("runner"))
+        assertTrue(manager.queue().resume("paused"))
+
+        assertTrue(manager.stopTask("paused"))
+
+        assertSame(runner, manager.currentTask())
+        assertEquals(0, paused.stops)
+        assertEquals(0, runner.stops)
+    }
+
+    @Test
     fun `stopping an unstarted entry has no global stop side effect`() {
         val manager = MaidTaskManager(null)
         val running = Task("running")
@@ -103,12 +138,33 @@ class MaidTaskManagerLifecycleTest {
         assertNotNull(manager.promoteTask("current"))
         assertEquals(3, manager.stopGroup("test"))
         assertEquals(0, manager.stopGroup("test"))
-        assertEquals(1, paused.stops)
+        assertEquals(0, paused.stops, "disposing a paused runtime must not stop the active navigator")
         assertEquals(1, current.stops)
         assertEquals(0, pending.stops)
         manager.tick()
         assertSame(other, manager.currentTask())
         assertEquals(0, other.stops)
+    }
+
+    @Test
+    fun `disposing a paused task does not stop the unrelated current runtime`() {
+        val manager = MaidTaskManager(null, Driver())
+        val paused = Task("paused")
+        val runner = Task("runner")
+        manager.add(paused, QueueKind.LONG)
+        manager.add(runner, QueueKind.LONG)
+        manager.tick()
+        assertSame(paused, manager.currentTask())
+        assertTrue(manager.pauseCurrent())
+        assertEquals("paused", manager.queue().longItems().first().id())
+        assertNotNull(manager.promoteTask("runner"))
+        assertSame(runner, manager.currentTask())
+
+        assertTrue(manager.stopTask("paused"))
+
+        assertSame(runner, manager.currentTask())
+        assertEquals(0, runner.stops)
+        assertEquals(0, paused.stops, "a paused task already released active controls in onSuspend")
     }
 
     @Test
