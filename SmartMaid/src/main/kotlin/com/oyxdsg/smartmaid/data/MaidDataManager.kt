@@ -39,32 +39,49 @@ object MaidDataManager {
     @JvmStatic
     fun hasOwnedMaid(server: MinecraftServer, owner: UUID): Boolean = findOwnedMaid(server, owner) != null
 
-    /** Called only after the new entity has been inserted successfully. */
-    fun registerSummoned(maid: SmartMaidEntity) {
+    internal class SummonFailure(val stage: String, cause: Exception) : IOException(cause)
+
+    private inline fun <T> snapshotStep(stage: String, action: () -> T): T = try {
+        action()
+    } catch (e: Exception) {
+        throw SummonFailure(stage, e)
+    }
+
+    /** Runs on the server thread; a successful pointer move is the commit point. */
+    internal fun summon(maid: SmartMaidEntity, insert: () -> Boolean): Boolean {
         val owner = requireNotNull(maid.ownerReference).uuid
         val server = requireNotNull(maid.level().server)
         val dir = dirFor(server)
-        val file = MaidDataFiles.dataFile(dir, owner, maid.uuid)
-        if (!MaidDataFiles.hasData(file)) writeSnapshot(maid, file)
-        // An unreadable predecessor prevents cleanup, not the existing selection/registration step.
-        val previous = try {
-            Result.success(MaidDataFiles.selectedSnapshotId(dir, owner))
-        } catch (e: Exception) {
-            Result.failure(e)
+        val plan = snapshotStep("选取") { MaidDataFiles.resolveSummon(dir, LEGACY_DIR, owner, maid.uuid) }
+        val prepared = snapshotStep("写入") { MaidDataFiles.stageSummon(plan) }
+        try {
+            prepared.copyFailure?.let { SmartMaid.LOGGER.warn("女仆存档复制失败，仅读取原存档 {}", plan.source, it) }
+            snapshotStep("读取") { prepared.readPath?.let { load(maid, MaidDataFiles.readSnapshot(it)) } }
+            maid.suppressSummonRemovalSave = true
+            val committed = snapshotStep("写入") {
+                MaidDataFiles.finishSummon(insert, rollback = { maid.discard() }) {
+                    MaidDataFiles.publishSummon(owner, maid.uuid, prepared, write = { writeSnapshot(maid, it) })
+                }
+            }
+            if (!committed) return false
+            maid.suppressSummonRemovalSave = false
+            summoned.add(maid)
+        } finally {
+            try { prepared.close() } catch (e: Exception) {
+                SmartMaid.LOGGER.warn("无法清理女仆存档暂存文件 {}", prepared.staged, e)
+            }
         }
-        MaidDataFiles.selectSnapshot(dir, owner, maid.uuid)
-        summoned.add(maid)
 
         // Retention is best effort after commit: a cleanup failure must not discard the new maid.
         try {
-            val previousId = previous.getOrThrow()
             val protected = activeOwnedMaids(server, owner).map { it.uuid }.toSet()
-            for (failed in MaidDataFiles.pruneSupersededSnapshots(dir, owner, maid.uuid, previousId, protected)) {
+            for (failed in MaidDataFiles.pruneSupersededSnapshots(dir, owner, maid.uuid, plan.previous, protected)) {
                 SmartMaid.LOGGER.warn("无法清理旧女仆快照 {}", failed)
             }
         } catch (e: Exception) {
             SmartMaid.LOGGER.warn("跳过玩家 {} 的旧女仆快照清理", owner, e)
         }
+        return true
     }
 
     @JvmStatic
@@ -102,21 +119,7 @@ object MaidDataManager {
         MaidDataFiles.replaceFile(file) { NbtIo.writeCompressed(tag, it) }
     }
 
-    @JvmStatic
-    fun load(maid: SmartMaidEntity) {
-        if (maid.level().isClientSide) return
-        val owner = maid.ownerReference?.uuid ?: return
-        val dir = dirFor(requireNotNull(maid.level().server))
-        val file = try {
-            MaidDataFiles.prepareSummon(dir, LEGACY_DIR, owner, maid.uuid)
-        } catch (e: IOException) {
-            // A copy failure never changes where future writes go.
-            val fallback = MaidDataFiles.recoverySource(dir, LEGACY_DIR, owner) ?: throw e
-            SmartMaid.LOGGER.warn("女仆存档复制失败，仅读取原存档 {}", fallback, e)
-            fallback
-        }
-        if (Files.notExists(file)) return
-        val tag = NbtIo.readCompressed(file, NbtAccounter.unlimitedHeap())
+    private fun load(maid: SmartMaidEntity, tag: CompoundTag) {
         val ops = RegistryOps.create(NbtOps.INSTANCE, maid.registryAccess())
         val list = tag.getListOrEmpty("equipment")
         for (i in list.indices) {
@@ -148,6 +151,7 @@ object MaidDataManager {
         }
     }
 
+    /** Explicit deletion removes the UUID snapshot only; a dangling selection requires operator recovery. */
     @JvmStatic
     fun delete(maid: SmartMaidEntity) {
         val owner = maid.ownerReference?.uuid ?: return

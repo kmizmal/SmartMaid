@@ -884,9 +884,12 @@ open class SmartMaidEntity(type: EntityType<out TamableAnimal>, level: Level) :
         return super.mobInteract(player, hand)
     }
 
+    // An inserted but uncommitted summon has no right to write the UUID snapshot on rollback.
+    internal var suppressSummonRemovalSave = false
+
     override fun onRemoval(reason: RemovalReason) {
         // 区块卸载直接调用 setRemoved，必须在 onRemoval 保存；死亡已在掉落后保存。
-        if (!this.level().isClientSide && reason != RemovalReason.KILLED) {
+        if (!this.level().isClientSide && reason != RemovalReason.KILLED && !suppressSummonRemovalSave) {
             MaidDataManager.save(this)
         }
         super.onRemoval(reason)

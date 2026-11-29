@@ -5,6 +5,12 @@ import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import java.nio.file.NoSuchFileException
+import java.nio.file.attribute.BasicFileAttributes
+import net.minecraft.nbt.CompoundTag
+import net.minecraft.nbt.ListTag
+import net.minecraft.nbt.NbtAccounter
+import net.minecraft.nbt.NbtIo
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.util.UUID
@@ -16,13 +22,42 @@ object MaidDataFiles {
 
     private fun selection(dir: Path, owner: UUID): Path = dir.resolve("$owner.latest")
 
-    internal fun hasData(file: Path): Boolean = Files.isRegularFile(file) && Files.size(file) > 0L
+    private fun attributesOrAbsent(path: Path): BasicFileAttributes? = try {
+        Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+    } catch (_: NoSuchFileException) {
+        null
+    }
+
+    internal fun hasData(file: Path): Boolean = attributesOrAbsent(file)?.let { it.isRegularFile && it.size() > 0L } == true
+
+    // The 26.2 full component-inventory/queue fixture accounts for 3,357,198 bytes in
+    // MaidSnapshotBudgetTest. 8 MiB is ~2.5× that; this is accounted NBT, not compressed size.
+    internal const val SNAPSHOT_NBT_BUDGET = 8L * 1024 * 1024
+
+    internal fun readSnapshot(path: Path, accounter: NbtAccounter = NbtAccounter.create(SNAPSHOT_NBT_BUDGET)): CompoundTag {
+        val tag = NbtIo.readCompressed(path, accounter)
+        fun validateRecords(compound: CompoundTag, name: String) {
+            val list = compound.get(name) ?: return
+            if (list !is ListTag || list.any { it !is CompoundTag }) throw IOException("Invalid snapshot section: $name")
+        }
+        validateRecords(tag, "equipment")
+        validateRecords(tag, "inventory")
+        val tasks = tag.get("tasks")
+        if (tasks != null) {
+            if (tasks !is CompoundTag) throw IOException("Invalid snapshot section: tasks")
+            validateRecords(tasks, "longTerm")
+            validateRecords(tasks, "shortTerm")
+        }
+        return tag
+    }
 
     internal fun selectedSnapshotId(dir: Path, owner: UUID): UUID? {
         val index = selection(dir, owner)
-        if (Files.notExists(index)) return null
+        val attrs = attributesOrAbsent(index) ?: return null
+        if (!attrs.isRegularFile || attrs.size() > 128) throw IOException("Invalid maid snapshot selection: $index")
         val maidId = try {
-            UUID.fromString(Files.readString(index).trim())
+            val raw = Files.readString(index).trim()
+            UUID.fromString(raw).also { require(it.toString().equals(raw, ignoreCase = true)) }
         } catch (e: IllegalArgumentException) {
             throw IOException("Invalid maid snapshot selection", e)
         }
@@ -31,8 +66,94 @@ object MaidDataFiles {
         return maidId
     }
 
-    internal fun recoverySource(dir: Path, legacyDir: Path, owner: UUID): Path? =
-        selectedSnapshotId(dir, owner)?.let { dataFile(dir, owner, it) } ?: legacySource(dir, legacyDir, owner)
+    internal data class SummonPlan(val target: Path, val previous: UUID?, val source: Path?)
+
+    internal data class PreparedSummon(
+        val plan: SummonPlan, val staged: Path?, val copyFailure: IOException?
+    ) : AutoCloseable {
+        val readPath: Path? get() = staged ?: plan.source
+
+        override fun close() {
+            staged?.let { Files.deleteIfExists(it) }
+        }
+    }
+
+    internal fun resolveSummon(dir: Path, legacyDir: Path, owner: UUID, maidId: UUID): SummonPlan {
+        val previous = selectedSnapshotId(dir, owner)
+        val source = if (previous != null) dataFile(dir, owner, previous) else legacySource(dir, legacyDir, owner)
+        if (source != null && !hasData(source)) throw IOException("Unreadable maid snapshot: $source")
+        return SummonPlan(dataFile(dir, owner, maidId), previous, source)
+    }
+
+    internal fun stageSummon(
+        plan: SummonPlan,
+        copy: (Path, Path) -> Unit = { source, staged -> Files.copy(source, staged, REPLACE_EXISTING) }
+    ): PreparedSummon {
+        val source = plan.source ?: return PreparedSummon(plan, null, null)
+        var staged: Path? = null
+        try {
+            Files.createDirectories(plan.target.parent)
+            staged = Files.createTempFile(plan.target.parent, plan.target.fileName.toString(), ".tmp")
+            copy(source, staged)
+            return PreparedSummon(plan, staged, null)
+        } catch (e: IOException) {
+            staged?.let {
+                try { Files.deleteIfExists(it) } catch (cleanup: IOException) { e.addSuppressed(cleanup) }
+            }
+            return PreparedSummon(plan, null, e)
+        }
+    }
+
+    internal fun finishSummon(insert: () -> Boolean, rollback: () -> Unit, commit: () -> Unit): Boolean {
+        try {
+            if (insert()) {
+                commit()
+                return true
+            }
+        } catch (e: Exception) {
+            try { rollback() } catch (cleanup: Exception) { e.addSuppressed(cleanup) }
+            throw e
+        }
+        rollback()
+        return false
+    }
+
+    /** Commit only after insertion. Never replace a pre-existing UUID target or roll back the pointer. */
+    internal fun publishSummon(
+        owner: UUID, maidId: UUID, prepared: PreparedSummon,
+        write: (Path) -> Unit,
+        publish: (Path, UUID, UUID) -> Unit = ::selectSnapshot
+    ) {
+        val (target, previous) = prepared.plan
+        val dir = target.parent
+        if (selectedSnapshotId(dir, owner) != previous) throw IOException("Maid snapshot selection changed")
+        val staged = prepared.staged
+        var fresh: Path? = null
+        var installed = false
+        try {
+            val candidate = staged ?: run {
+                Files.createDirectories(dir)
+                Files.createTempFile(dir, target.fileName.toString(), ".tmp").also {
+                    fresh = it
+                    write(it)
+                }
+            }
+            if (!hasData(candidate)) throw IOException("Cannot publish an empty maid snapshot")
+            // Same-directory move without REPLACE_EXISTING: an unrelated UUID collision is not ours to delete.
+            Files.move(candidate, target)
+            installed = true
+            if (selectedSnapshotId(dir, owner) != previous) throw IOException("Maid snapshot selection changed")
+            publish(dir, owner, maidId)
+        } catch (e: Exception) {
+            if (installed) {
+                try { Files.deleteIfExists(target) } catch (cleanup: Exception) { e.addSuppressed(cleanup) }
+            }
+            fresh?.let {
+                try { Files.deleteIfExists(it) } catch (cleanup: Exception) { e.addSuppressed(cleanup) }
+            }
+            throw e
+        }
+    }
 
     internal fun pruneSupersededSnapshots(
         dir: Path, owner: UUID, selected: UUID, previous: UUID?, protected: Set<UUID>
@@ -78,15 +199,17 @@ object MaidDataFiles {
 
     private fun legacySource(dir: Path, legacyDir: Path, owner: UUID): Path? =
         sequenceOf(dir.resolve("$owner.dat"), legacyDir.resolve("$owner.dat"))
-            .firstOrNull { !Files.notExists(it) }
+            .firstOrNull { attributesOrAbsent(it) != null }
 
     @JvmStatic
     fun migrateLegacy(dir: Path, legacyDir: Path, owner: UUID, maidId: UUID): Path =
         prepare(dataFile(dir, owner, maidId)) { legacySource(dir, legacyDir, owner) }
 
     @JvmStatic
-    fun prepareSummon(dir: Path, legacyDir: Path, owner: UUID, maidId: UUID): Path =
-        prepare(dataFile(dir, owner, maidId)) { recoverySource(dir, legacyDir, owner) }
+    fun prepareSummon(dir: Path, legacyDir: Path, owner: UUID, maidId: UUID): Path {
+        val plan = resolveSummon(dir, legacyDir, owner, maidId)
+        return prepare(plan.target) { plan.source }
+    }
 
     private inline fun prepare(target: Path, source: () -> Path?): Path {
         if (hasData(target)) return target
@@ -99,21 +222,24 @@ object MaidDataFiles {
     @JvmStatic
     fun selectSnapshot(dir: Path, owner: UUID, maidId: UUID) {
         require(hasData(dataFile(dir, owner, maidId))) { "Cannot select an empty maid snapshot" }
-        replaceFile(selection(dir, owner)) { Files.writeString(it, maidId.toString()) }
+        replaceFile(selection(dir, owner), requireAtomic = true) { Files.writeString(it, maidId.toString()) }
     }
 
-    internal inline fun replaceFile(target: Path, write: (Path) -> Unit) {
+    internal inline fun replaceFile(target: Path, requireAtomic: Boolean = false, write: (Path) -> Unit) {
         Files.createDirectories(target.parent)
         val temp = Files.createTempFile(target.parent, target.fileName.toString(), ".tmp")
         try {
             write(temp)
             try {
                 Files.move(temp, target, ATOMIC_MOVE, REPLACE_EXISTING)
-            } catch (_: AtomicMoveNotSupportedException) {
+            } catch (e: AtomicMoveNotSupportedException) {
+                // A failed non-atomic move leaves the destination state unspecified. Do not risk that for .latest.
+                if (requireAtomic) throw e
                 Files.move(temp, target, REPLACE_EXISTING)
             }
-        } finally {
-            Files.deleteIfExists(temp)
+        } catch (e: Exception) {
+            try { Files.deleteIfExists(temp) } catch (cleanup: Exception) { e.addSuppressed(cleanup) }
+            throw e
         }
     }
 }

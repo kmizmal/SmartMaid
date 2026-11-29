@@ -46,6 +46,108 @@ class MaidSnapshotRetentionTest {
     }
 
     @Test
+    fun failedCopyKeepsOriginalReadPathEvenWhenSelectionChanges() {
+        val original = putSnapshot(1, "original")
+        val incoming = putSnapshot(2, "other")
+        val new = maidId(3)
+        MaidDataFiles.selectSnapshot(dir, owner, original)
+        val plan = MaidDataFiles.resolveSummon(dir, legacyDir, owner, new)
+        MaidDataFiles.stageSummon(plan) { _, _ ->
+            MaidDataFiles.selectSnapshot(dir, owner, incoming)
+            throw IOException("injected copy failure")
+        }.use { prepared ->
+            assertEquals("original", Files.readString(prepared.readPath!!))
+            assertThrows(IOException::class.java) {
+                MaidDataFiles.publishSummon(owner, new, prepared, write = { Files.writeString(it, "new") })
+            }
+        }
+        assertEquals(incoming.toString(), Files.readString(pointer))
+        assertFalse(Files.exists(snapshot(new)))
+    }
+
+    @Test
+    fun failedCopyRequiresFreshWriteAfterSuccessfulInsertion() {
+        val original = putSnapshot(1, "original")
+        val new = maidId(2)
+        MaidDataFiles.selectSnapshot(dir, owner, original)
+        val plan = MaidDataFiles.resolveSummon(dir, legacyDir, owner, new)
+        MaidDataFiles.stageSummon(plan) { _, _ -> throw IOException("injected copy failure") }.use { prepared ->
+            assertEquals("original", Files.readString(prepared.readPath!!))
+            assertFalse(Files.exists(snapshot(new)))
+            MaidDataFiles.publishSummon(owner, new, prepared, write = { Files.writeString(it, "fresh bytes") })
+        }
+        assertEquals("fresh bytes", Files.readString(snapshot(new)))
+        assertEquals("original", Files.readString(snapshot(original)))
+        assertEquals(new.toString(), Files.readString(pointer))
+    }
+
+    @Test
+    fun failedPointerWriteRemovesOnlyNewTargetAndDoesNotRewindPointer() {
+        val original = putSnapshot(1, "original")
+        val incoming = putSnapshot(2, "other")
+        val new = maidId(3)
+        MaidDataFiles.selectSnapshot(dir, owner, original)
+        val plan = MaidDataFiles.resolveSummon(dir, legacyDir, owner, new)
+        MaidDataFiles.stageSummon(plan).use { prepared ->
+            assertThrows(IOException::class.java) {
+                MaidDataFiles.publishSummon(owner, new, prepared, write = { error("staged copy should be used") }) { _, _, _ ->
+                    MaidDataFiles.selectSnapshot(dir, owner, incoming)
+                    throw IOException("injected publish failure")
+                }
+            }
+        }
+        assertEquals(incoming.toString(), Files.readString(pointer))
+        assertEquals("original", Files.readString(snapshot(original)))
+        assertEquals("other", Files.readString(snapshot(incoming)))
+        assertFalse(Files.exists(snapshot(new)))
+    }
+
+    @Test
+    fun rejectedInsertionNeverPublishesOrPrunes() {
+        val original = putSnapshot(1, "original")
+        val historical = putSnapshot(2, "historical")
+        val new = maidId(3)
+        MaidDataFiles.selectSnapshot(dir, owner, original)
+        val plan = MaidDataFiles.resolveSummon(dir, legacyDir, owner, new)
+        MaidDataFiles.stageSummon(plan).use { prepared ->
+            var active = 0
+            assertFalse(MaidDataFiles.finishSummon(insert = { false }, rollback = { active = 0 }) {
+                MaidDataFiles.publishSummon(owner, new, prepared, write = { error("insert failed") })
+            })
+            assertEquals(0, active)
+        }
+        assertEquals(original.toString(), Files.readString(pointer))
+        assertEquals("historical", Files.readString(snapshot(historical)))
+        assertFalse(Files.exists(snapshot(new)))
+    }
+
+    @Test
+    fun persistentWriteFailureDiscardsInsertedEntityWithoutLosingHistory() {
+        val previous = putSnapshot(1, "previous")
+        val original = putSnapshot(2, "original")
+        val new = maidId(3)
+        MaidDataFiles.selectSnapshot(dir, owner, original)
+        val plan = MaidDataFiles.resolveSummon(dir, legacyDir, owner, new)
+        MaidDataFiles.stageSummon(plan) { _, _ -> throw IOException("injected copy failure") }.use { prepared ->
+            var active = 0
+            assertThrows(IOException::class.java) {
+                MaidDataFiles.finishSummon(insert = { active++; true }, rollback = { active-- }) {
+                    MaidDataFiles.publishSummon(owner, new, prepared, write = {
+                        Files.writeString(it, "partial")
+                        throw IOException("injected permanent write failure")
+                    })
+                }
+            }
+            assertEquals(0, active)
+        }
+        assertEquals(original.toString(), Files.readString(pointer))
+        assertEquals("original", Files.readString(snapshot(original)))
+        assertEquals("previous", Files.readString(snapshot(previous)))
+        assertFalse(Files.exists(snapshot(new)))
+        assertEquals(setOf(snapshot(original).fileName, snapshot(previous).fileName, pointer.fileName), fileNames())
+    }
+
+    @Test
     fun prepareDoesNotPrune() {
         val old = putSnapshot(1, "older")
         val selected = putSnapshot(2, "current")

@@ -60,6 +60,16 @@ class MaidDataFilesTest {
     }
 
     @Test
+    void existingTargetDoesNotHideMalformedSelection() throws IOException {
+        UUID owner = UUID.randomUUID(), maid = UUID.randomUUID();
+        Path target = Files.writeString(MaidDataFiles.dataFile(temp, owner, maid), "untouched");
+        Files.writeString(temp.resolve(owner + ".latest"), "not-a-uuid");
+        Files.writeString(temp.resolve(owner + ".dat"), "stale");
+        assertThrows(IOException.class, () -> MaidDataFiles.prepareSummon(temp, temp, owner, maid));
+        assertEquals("untouched", Files.readString(target));
+    }
+
+    @Test
     void missingSelectedSnapshotDoesNotSilentlyRestoreStaleLegacy() throws IOException {
         UUID owner = UUID.randomUUID(), next = UUID.randomUUID();
         Files.writeString(temp.resolve(owner + ".dat"), "stale");

@@ -22,9 +22,13 @@ object SummonMaidCommand {
 
     private fun summon(source: CommandSourceStack, player: ServerPlayer): Int = try {
         doSummon(source, player)
+    } catch (e: MaidDataManager.SummonFailure) {
+        SmartMaid.LOGGER.error("summonmaid 存档{}失败", e.stage, e)
+        source.sendFailure(Component.literal("女仆召唤失败：存档${e.stage}失败"))
+        0
     } catch (e: Exception) {
         SmartMaid.LOGGER.error("summonmaid 执行失败", e)
-        source.sendFailure(Component.literal("女仆召唤失败: $e"))
+        source.sendFailure(Component.literal("女仆召唤失败"))
         0
     }
 
@@ -38,14 +42,7 @@ object SummonMaidCommand {
         maid.setPos(player.x, player.y, player.z)
         maid.tame(player)
         maid.setOrderedToSit(false)
-        MaidDataManager.load(maid)
-        if (!level.addFreshEntity(maid)) return 0
-        try {
-            MaidDataManager.registerSummoned(maid)
-        } catch (e: Exception) {
-            maid.discard()
-            throw e
-        }
+        if (!MaidDataManager.summon(maid) { level.addFreshEntity(maid) }) return 0
         maid.settings
         MaidWsClient.notifyPresence(maid, true)
         maid.showBubble(Component.literal("主人好呀，我来了~"), 80)
