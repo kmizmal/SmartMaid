@@ -99,6 +99,13 @@ open class MaidTaskManager(private val maid: SmartMaidEntity?) {
         task: MaidAITask?, id: String, cmd: String, params: JsonObject,
         kind: QueueKind, front: Boolean, displayName: String?,
         groupId: String?, parentLabel: String?, priority: Int
+    ): EnqueueResult = enqueueTask(task, id, cmd, params, kind, front, displayName, groupId, parentLabel, priority, null)
+
+    internal fun enqueueTask(
+        task: MaidAITask?, id: String, cmd: String, params: JsonObject,
+        kind: QueueKind, front: Boolean, displayName: String?,
+        groupId: String?, parentLabel: String?, priority: Int,
+        rebuild: ((JsonObject) -> MaidAITask?)?
     ): EnqueueResult {
         if (task == null) {
             return EnqueueResult.rejected("invalid", null, "任务为空")
@@ -159,6 +166,7 @@ open class MaidTaskManager(private val maid: SmartMaidEntity?) {
 
         // 5. 入队
         val qt = QueuedTask(id, kind, cmd, params)
+        qt.rebuild = rebuild
         qt.displayName = displayName
         qt.mutexKey = key
         qt.groupId = groupId
@@ -304,16 +312,18 @@ open class MaidTaskManager(private val maid: SmartMaidEntity?) {
         MaidDebug.log("任务取消: " + cur.cmd())
         val task = this.runtimeTasks.remove(cur.id())
         this.startedIds.remove(cur.id())
+        if (this.queue.current() === cur) this.queue.cancelCurrent()
         stopSafely(task, cur)
-        this.queue.cancelCurrent()
     }
 
-    private fun stopSafely(task: MaidAITask?, entry: QueuedTask) {
+    private fun stopSafely(task: MaidAITask?, entry: QueuedTask): Boolean {
         try {
             task?.forceStop(this.maid)
+            return true
         } catch (stop: Throwable) {
             if (stop is VirtualMachineError || stop is ThreadDeath) throw stop
             SmartMaid.LOGGER.error("女仆任务 forceStop 异常: cmd={} queue={} id={}", entry.cmd(), entry.queue(), entry.id(), stop)
+            return false
         }
     }
 
@@ -378,6 +388,7 @@ open class MaidTaskManager(private val maid: SmartMaidEntity?) {
         var finished = false
         executeTaskTick(task, cur) {
             task.tick(maid)
+            if (this.queue.current() !== cur) return@executeTaskTick
             // 资源阻塞（如无空闲熔炉）：暂停 + 让出队头，等资源空出再恢复（§8.8b）
             if (task.isBlocked() && !task.isDone()) {
                 blockCurrent()
@@ -404,18 +415,43 @@ open class MaidTaskManager(private val maid: SmartMaidEntity?) {
                 val result = if (timedOut) "超时" else task.result()
                 val end = if (timedOut) State.FAILED else State.DONE
                 MaidDebug.log("任务结束: " + task.taskId() + " result=$result ticks=" + this.ticks)
-                task.forceStop(this.maid)
-                this.queue.finishCurrent(end, result)
-                forgetRuntime(cur)
-                if (end == State.FAILED) {
-                    noteFail(cur.queue())
-                } else {
-                    noteSuccess(cur.queue())
-                }
+                completeCurrent(task, cur, end, result)
                 finished = true
             }
         }
         if (finished) startNextLoop()
+    }
+
+    internal fun completeCurrent(task: MaidAITask, cur: QueuedTask, end: State, result: String) {
+        if (this.queue.current() !== cur || this.runtimeTasks[cur.id()] !== task) return
+        // Detach before forceStop so a reentrant cancel cannot stop the same runtime twice.
+        forgetRuntime(cur)
+        val stopped = stopSafely(task, cur)
+        if (this.queue.current() !== cur) return
+        var finalState = end
+        var finalResult = result
+        if (!stopped) {
+            finalState = State.FAILED
+            finalResult = "任务停止失败"
+        } else if (end == State.DONE && cur.queue() == QueueKind.LONG) {
+            val replacement = try {
+                cur.rebuild?.invoke(cur.params())
+            } catch (cause: Throwable) {
+                if (cause is VirtualMachineError || cause is ThreadDeath) throw cause
+                SmartMaid.LOGGER.error("女仆长期任务重建异常: cmd={} id={}", cur.cmd(), cur.id(), cause)
+                null
+            }
+            if (this.queue.current() !== cur) return
+            if (replacement == null || replacement === task) {
+                finalState = State.FAILED
+                finalResult = "长期任务无法重建"
+            } else {
+                cur.progress = null
+                this.runtimeTasks[cur.id()] = replacement
+            }
+        }
+        this.queue.finishCurrent(finalState, finalResult)
+        if (finalState == State.FAILED) noteFail(cur.queue()) else noteSuccess(cur.queue())
     }
 
     internal fun hasRuntimeTask(id: String): Boolean = this.runtimeTasks.containsKey(id)
@@ -432,10 +468,12 @@ open class MaidTaskManager(private val maid: SmartMaidEntity?) {
             if (cause is VirtualMachineError || cause is ThreadDeath) throw cause
             SmartMaid.LOGGER.error("女仆任务 tick 异常: task={} queue={} id={}", task?.taskId() ?: cur.cmd(), cur.queue(), cur.id(), cause)
             if (this.queue.current() === cur) {
-                stopSafely(task, cur)
-                this.queue.finishCurrent(State.FAILED, "任务异常: " + (cause.message ?: cause.javaClass.simpleName))
                 forgetRuntime(cur)
-                noteFail(cur.queue())
+                stopSafely(task, cur)
+                if (this.queue.current() === cur) {
+                    this.queue.finishCurrent(State.FAILED, "任务异常: " + (cause.message ?: cause.javaClass.simpleName))
+                    noteFail(cur.queue())
+                }
             }
             return false
         }
@@ -612,6 +650,7 @@ open class MaidTaskManager(private val maid: SmartMaidEntity?) {
         }
         val id = it.getStringOr("id", "restored-" + (++this.soloSeq))
         val qt = QueuedTask(id, kind, cmd, params)
+        qt.rebuild = { currentParams -> factory.create(this.maid, cmd, currentParams, StringBuilder()) }
         qt.displayName = it.getStringOr("name", cmd)
         qt.mutexKey = it.getStringOr("mutexKey", "")
         qt.groupId = it.getStringOr("group", "")

@@ -17,6 +17,8 @@ class QueuedTask(val id: String, var queue: QueueKind, val cmd: String, val para
     var interruptCount: Int = 0
     var runAttempts: Int = 0
     var progress: JsonObject? = null
+    // Not serialized: restore captures a new construction context for this session.
+    internal var rebuild: ((JsonObject) -> MaidAITask?)? = null
     var enqueuedAtTick: Long = 0
     var startedAtTick: Long = 0
     var lastActiveTick: Long = 0

@@ -119,7 +119,9 @@ object MaidAIBridge {
             }
             "script" -> {
                 // 原子层指令协议：AI 一次性规划的多步指令流，模组侧 ScriptTask 顺序执行。
-                ScriptTask.validate(params)?.let { return MaidCommandResult.fail(id, it) }
+                val factory = taskFactory(maid)
+                val err = StringBuilder()
+                val script = factory.create(maid, cmd, params, err) ?: return MaidCommandResult.fail(id, err.toString())
                 // script 也可入队（Q9）：queue:true 时与普通任务同样处理（script 不参与 mutex 互斥）
                 if (req.has("queue") && req.get("queue").asBoolean) {
                     val kind = if (req.has("long_term") && req.get("long_term").asBoolean) QueueKind.LONG else QueueKind.SHORT
@@ -128,15 +130,16 @@ object MaidAIBridge {
                     val groupId = if (req.has("group") && !req.get("group").isJsonNull) req.get("group").asString else null
                     val parentLabel = if (req.has("group_label") && !req.get("group_label").isJsonNull) req.get("group_label").asString else null
                     val er = manager.enqueueTask(
-                        ScriptTask(params), id, "script", params, kind, owner,
-                        MaidTaskNames.display("script", params), groupId, parentLabel, priority
+                        script, id, "script", params, kind, owner,
+                        MaidTaskNames.display("script", params), groupId, parentLabel, priority,
+                        { latest -> factory.create(maid, cmd, latest, StringBuilder()) }
                     )
                     return enqueueReceipt(id, kind, er)
                 }
                 if (!cancelPrevious && manager.isAiBusy()) {
                     return MaidCommandResult.fail(id, "女仆已有任务运行中（cancel_previous=false）")
                 }
-                val started = manager.setTask(ScriptTask(params))
+                val started = manager.setTask(script)
                 if (!started) {
                     return MaidCommandResult.fail(id, "脚本前置条件不满足")
                 }
@@ -151,7 +154,8 @@ object MaidAIBridge {
 
         // 任务指令
         val err = StringBuilder()
-        val task = buildTask(maid, cmd, params, err) ?: return MaidCommandResult.fail(
+        val factory = taskFactory(maid)
+        val task = factory.create(maid, cmd, params, err) ?: return MaidCommandResult.fail(
             id,
             if (err.length > 0) err.toString() else "未知指令: $cmd"
         )
@@ -164,7 +168,8 @@ object MaidAIBridge {
             val parentLabel = if (req.has("group_label") && !req.get("group_label").isJsonNull) req.get("group_label").asString else null
             val er = manager.enqueueTask(
                 task, id, cmd, params, kind, owner, MaidTaskNames.display(cmd, params),
-                groupId, parentLabel, priority
+                groupId, parentLabel, priority,
+                { latest -> factory.create(maid, cmd, latest, StringBuilder()) }
             )
             return enqueueReceipt(id, kind, er)
         }
@@ -318,7 +323,27 @@ object MaidAIBridge {
 
     /** 供 [ScriptTask] 复用：把脚本 step 的指令参数构造成子任务（含集成任务/基础任务）。 */
     @JvmStatic
-    fun buildTask(maid: SmartMaidEntity, cmd: String, params: JsonObject, err: StringBuilder): MaidAITask? {
+    fun buildTask(maid: SmartMaidEntity, cmd: String, params: JsonObject, err: StringBuilder): MaidAITask? =
+        buildTaskAt(maid, cmd, params, err, maid.blockPosition(), maid.getOpenedContainer())
+
+    /** Top-level dispatch/restore. Scripts still build their children against the live position. */
+    internal fun taskFactory(maid: SmartMaidEntity): MaidTaskManager.TaskFactory {
+        val base = maid.blockPosition().immutable()
+        val container = maid.getOpenedContainer()?.immutable()
+        return MaidTaskManager.TaskFactory { m, cmd, params, err ->
+            if (m == null || cmd == null || params == null || err == null) null
+            else if (cmd == "script") {
+                val error = ScriptTask.validate(params)
+                if (error == null) ScriptTask(params) else { err.append(error); null }
+            } else buildTaskAt(m, cmd, params, err, base, container)
+        }
+    }
+
+    private fun buildTaskAt(
+        maid: SmartMaidEntity, cmd: String, params: JsonObject, err: StringBuilder,
+        base: BlockPos, container: BlockPos?
+    ): MaidAITask? {
+        fun position() = parsePos(base, params, "pos", err)
         return when (cmd) {
             "attack" -> {
                 val targetType = resolveEntityType(params, err)
@@ -335,15 +360,11 @@ object MaidAIBridge {
                 // 坐标可省：不给 pos 时以女仆当前脚下为中心自动探测周围矿物
                 // （range 默认 12 覆盖水平整片矿脉，垂直由 MineTask 内部 8 格；
                 // 给了 pos 则按指定范围）
-                var pos = parsePos(maid, params, "pos", err)
-                if (pos == null) {
-                    err.setLength(0)   // pos 可选，缺省不算错误
-                    pos = maid.blockPosition()
-                }
+                val pos = if (params.has("pos")) position() ?: return null else base
                 MineTask(pos, intParam(params, "range", 12), intParam(params, "count", 8))
             }
             "farm" -> {
-                val pos = parsePos(maid, params, "pos", err)
+                val pos = position()
                 if (pos == null) {
                     null
                 } else {
@@ -351,11 +372,11 @@ object MaidAIBridge {
                 }
             }
             "build" -> {
-                val pos = parsePos(maid, params, "pos", err)
+                val pos = position()
                 if (pos == null) {
                     null
                 } else if (params.has("blocks")) {
-                    BuildTask(parseBlocks(maid, params.get("blocks"), err))
+                    BuildTask(parseBlocks(base, params.get("blocks"), err))
                 } else {
                     BuildTask(stackUp(pos, intParam(params, "height", 1)))
                 }
@@ -365,18 +386,18 @@ object MaidAIBridge {
             "smelt" -> smeltTask(maid, params, err)
             "transfer" -> transferTask(maid, params, err)
             "chestopen" -> {
-                val pos = parsePos(maid, params, "pos", err)
+                val pos = position()
                 if (pos == null) {
                     null
                 } else {
                     ChestOpenTask(pos)
                 }
             }
-            "chestput" -> chestPutTask(maid, params, err)
-            "chesttake" -> chestTakeTask(maid, params, err)
+            "chestput" -> chestPutTask(maid, container, params, err)
+            "chesttake" -> chestTakeTask(maid, container, params, err)
             "cheststore" -> {
                 // 存箱打包成一个原子队列项（开箱 → 放入）
-                val pos = parsePos(maid, params, "pos", err)
+                val pos = position()
                 if (pos == null) {
                     null
                 } else {
@@ -384,7 +405,7 @@ object MaidAIBridge {
                 }
             }
             "move" -> {
-                val pos = parsePos(maid, params, "pos", err)
+                val pos = position()
                 if (pos == null) {
                     null
                 } else {
@@ -392,7 +413,7 @@ object MaidAIBridge {
                 }
             }
             "look" -> {
-                val pos = parsePos(maid, params, "pos", err)
+                val pos = position()
                 if (pos == null) {
                     null
                 } else {
@@ -402,7 +423,7 @@ object MaidAIBridge {
                 }
             }
             "break" -> {
-                val pos = parsePos(maid, params, "pos", err)
+                val pos = position()
                 if (pos == null) {
                     null
                 } else {
@@ -410,7 +431,7 @@ object MaidAIBridge {
                 }
             }
             "place" -> {
-                val pos = parsePos(maid, params, "pos", err)
+                val pos = position()
                 if (pos == null) {
                     null
                 } else {
@@ -418,7 +439,7 @@ object MaidAIBridge {
                 }
             }
             "use" -> {
-                val pos = parsePos(maid, params, "pos", err)
+                val pos = position()
                 if (pos == null) {
                     null
                 } else {
@@ -502,8 +523,7 @@ object MaidAIBridge {
         return TransferTask(from, to, intParam(params, "count", 64))
     }
 
-    private fun chestPutTask(maid: SmartMaidEntity, params: JsonObject, err: StringBuilder): MaidAITask? {
-        val pos = maid.getOpenedContainer()
+    private fun chestPutTask(maid: SmartMaidEntity, pos: BlockPos?, params: JsonObject, err: StringBuilder): MaidAITask? {
         if (pos == null || !PerceptionBlockUtil.isContainerAt(maid.level(), pos)) {
             err.append("女仆还没打开箱子（或箱子不在了），先 chestopen")
             return null
@@ -511,8 +531,7 @@ object MaidAIBridge {
         return TransferTask(Slots.mainhand(), Slots.container(pos, -1), intParam(params, "count", 64))
     }
 
-    private fun chestTakeTask(maid: SmartMaidEntity, params: JsonObject, err: StringBuilder): MaidAITask? {
-        val pos = maid.getOpenedContainer()
+    private fun chestTakeTask(maid: SmartMaidEntity, pos: BlockPos?, params: JsonObject, err: StringBuilder): MaidAITask? {
         if (pos == null || !PerceptionBlockUtil.isContainerAt(maid.level(), pos)) {
             err.append("女仆还没打开箱子（或箱子不在了），先 chestopen")
             return null
@@ -561,7 +580,10 @@ object MaidAIBridge {
 
     /** 解析坐标参数：[x,y,z]，元素可为数字或 ~ / ~5（以女仆位置为基准）。供查询原子/脚本复用。 */
     @JvmStatic
-    fun parsePos(maid: SmartMaidEntity, params: JsonObject, key: String, err: StringBuilder): BlockPos? {
+    fun parsePos(maid: SmartMaidEntity, params: JsonObject, key: String, err: StringBuilder): BlockPos? =
+        parsePos(maid.blockPosition(), params, key, err)
+
+    private fun parsePos(base: BlockPos, params: JsonObject, key: String, err: StringBuilder): BlockPos? {
         if (!params.has(key) || !params.get(key).isJsonArray) {
             err.append("缺少坐标参数: ").append(key).append("（格式 [x,y,z]）")
             return null
@@ -571,7 +593,6 @@ object MaidAIBridge {
             err.append("坐标参数需 3 个分量: ").append(key)
             return null
         }
-        val base = maid.blockPosition()
         val x = parseCoord(base.x, arr.get(0))
         val y = parseCoord(base.y, arr.get(1))
         val z = parseCoord(base.z, arr.get(2))
@@ -643,13 +664,12 @@ object MaidAIBridge {
     }
 
     /** 解析 blocks 列表（build 用）：[[x,y,z],...] */
-    private fun parseBlocks(maid: SmartMaidEntity, blocks: JsonElement, err: StringBuilder): List<BlockPos> {
+    private fun parseBlocks(base: BlockPos, blocks: JsonElement, err: StringBuilder): List<BlockPos> {
         val list = ArrayList<BlockPos>()
         if (blocks.isJsonArray) {
             for (e in blocks.asJsonArray) {
                 if (e.isJsonArray && e.asJsonArray.size() >= 3) {
                     val a = e.asJsonArray
-                    val base = maid.blockPosition()
                     val x = parseCoord(base.x, a.get(0))
                     val y = parseCoord(base.y, a.get(1))
                     val z = parseCoord(base.z, a.get(2))
