@@ -29,7 +29,7 @@ git diff --cached --check
 git diff --check main...HEAD
 ```
 
-- 当前双版本各 **15 suites / 61 tests / 0 failures/errors/skips**（2026-11-28）；此前 8 suites / 40 tests、7 suites / 37 tests 和 6 suites / 33 tests 均为历史基线，新增测试须说明计数变化。6 suites / 33 tests 是新增命令 suite 前的历史基线。
+- 当前 PR 的双版本构建与 JUnit 校验入口见 [构建工作流](../.github/workflows/smartmaid-build.yml) 和 [操作卡](../docs/superpowers/handoffs/2026-11-24-loom-test-runbook.md#5-构建与门禁)。从新生成的 XML 统计套数、用例数、失败/错误/跳过及新增回归，不以历史数量验收。2026-11-28（生产/JUnit 基线 `ae0d558`）双版本各 **15 suites / 61 tests / 0 failures/errors/skips**；此前 8/40、7/37、6/33 也都是历史基线。
 - 双版本 clean build 的完整命令、版本参数及 XML 归档顺序见操作卡。Kotlin 发布包使用 Wrapper；旧纯 javac 的 `compile_check.py --package` 不是当前 Kotlin 编译/打包入口。
 - `SMARTMAID_MC_DIR` 已指向真实 `run`，clienttest 不传 `--series`。静态工具的 `--series 26.2` 是版本选择，需要保留；不能直接把它改为 26.3 就声称完成了该版本的所有静态验证。
 - AutoTest 在单机集成服务器执行：按轮部署至 `run/config/smartmaid/autotest.json`，确认入场和本轮断言后正常退出，不能用旧 done 文件签收。

@@ -4,8 +4,8 @@
 
 ## 当前入口
 
-- [2026-11-28 可用性验收报告](handoffs/2026-11-28-usability-validation-report.md)：最新实机验收、证据边界与队列缺陷最小修复边界。
-- [Loom 测试操作卡](handoffs/2026-11-24-loom-test-runbook.md)：当前构建、运行、归档与取证步骤；基线已更新为双版本 15 suites / 61 tests。
+- [Loom 测试操作卡](handoffs/2026-11-24-loom-test-runbook.md) 与 [SmartMaid 构建工作流](../../.github/workflows/smartmaid-build.yml)：当前双版本构建、运行、归档与取证入口；以本次受测提交和新产物为准。
+- [2026-11-28 可用性验收报告](handoffs/2026-11-28-usability-validation-report.md)：生产/JUnit 基线 `ae0d558` 的历史证据，保留 15 suites / 61 tests 和原队列 FAIL，不代表当前 PR 验收。
 - [战斗与移动安全阶段计划](plans/2026-11-27-post-p3-team-plan.md)：2026-11-27 提案，未执行，供负责人分派。
 
 ## 历史里程碑（保留用于追溯）

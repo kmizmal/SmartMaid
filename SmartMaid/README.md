@@ -82,7 +82,7 @@ SmartMaid 是**桌面宠物 DeskPet 的 Minecraft 侧搭档**——女仆的 AI 
 - **干跑查询 `craft_check`（M6-a）**：不消耗材料的配方预检——逐项回报「需要什么材料 / 女仆现有多少 / 够不够」（`options/need/have/ok`，支持 tag 类配方如「任意木板×3」）。桌宠侧 NLU 靠它在自动合成前判断并向用户解释缺料
 - **物品索引下发 `item_index`（M6-b）**：握手后把「当前语言的物品显示名 → `minecraft:id`」的完整映射表推给桌宠（客户端 `I18n` 取名，覆盖 mod 物品），桌宠即可本地做中文/拼音模糊匹配（语音「稿子」→「镐子」）；专用服务端无语言资源时自动跳过
 - **桌宠联动下行 (M5-a)**：女仆事件按 20s 窗口聚合落到 `<游戏目录>/deskpet/maid/YYYYMMDD-HHMM.jsonl`（事件 type 复用桌宠已认识的 `damage` / `summary`，桌宠侧零改动渲染中文）；状态快照随窗口附带于 `maid` 字段
-- **桌宠联动上行 (M5-b)**：JDK 25 内置 WebSocket Client 连桌宠 `ws://127.0.0.1:21420`，5s 心跳 + 指数退避（1s→30s）+ 可选 token 握手；上行 `hello`/`perception`/`event`/`command_result`/`pong`，下行 `command`/`speak`/`animation`/`ping`；回调线程铁律——一律 `server.execute()` 切回服务端线程再碰世界
+- **桌宠联动上行 (M5-b)**：JDK 25 内置 WebSocket Client 连桌宠 `ws://127.0.0.1:21420`，默认关闭、仅集成服使用；启用时须通过非空共享 token 握手（桌宠返回 `hello_ack.ok: true`），5s 心跳 + 指数退避（1s→30s）；上行 `hello`/`perception`/`event`/`command_result`/`pong`，下行 `command`/`speak`/`animation`/`ping`；回调线程铁律——一律 `server.execute()` 切回服务端线程再碰世界
 - **感知增量 diff (M-P1)**：差异只发 `{changed, removed}`，接收方递归合并；首帧全量、断线 reset；真机 5761B → 971B，降 **83.1%**
 - **寻路降级（挖方块 + 搭路）**：原版寻路失败 / 路径没真正到目标（被墙水阻断） / 明显绕远（路径节点 > 直线距离×3）时，自动切换到**物理直线路径**——直线朝目标走，途中遇 2 格以上墙/头顶挡就**挖掉**、遇 1 格台阶直接跳、遇深沟/水面/需向上就**搭方块**（只耗普通建材，不浪费贵重物品）；直线过程中每 40 tick 重评估原版寻路，代价回落到阈值内自动**切回正常寻路**（动态可逆）
 - **挖掘能力对齐玩家（2026-09-21，真机验证通过）**：挖掘执行器重构为"玩家准星命中哪个方块挖哪个"——`MaidActions.lineHit` 返回视线命中的第一个方块：
@@ -141,7 +141,7 @@ $env:JAVA_HOME = '<本机 JDK 25 安装目录>'
 .\gradlew.bat --offline --no-daemon --console=plain clean build '-Pmc_series=26.3' '-Pminecraft_version=26.3' '-Ploader_version=0.19.5' '-Ploom_version=1.18.4' '-Pfabric_api_version=0.161.0+26.3'
 ```
 
-26.2 与 26.3 的离线 `clean build` 均已通过，各 15 suites / 61 tests，无失败、错误或跳过。构建不代替游戏内手工验收；本轮范围见[可用性修复报告](../docs/PROJECT_USABILITY_ANALYSIS_2026-11-27.md#修复与验收2026-11-27)。Kotlin 生产代码统一使用 Gradle 构建，旧 `compile_check.py --package` 的纯 javac 流程不是当前发布入口。离线执行需本机已有依赖缓存；首次下载按本机网络环境准备。
+当前双版本构建、Loader 解析、测试和产物取证见 [Loom 操作卡](../docs/superpowers/handoffs/2026-11-24-loom-test-runbook.md#5-构建与门禁) 与 [GitHub Actions 工作流](../.github/workflows/smartmaid-build.yml)。以上是已有依赖缓存时的构建命令；首次下载去掉 `--offline`。2026-11-28 的历史基线（生产/JUnit `ae0d558`）双版本各 15 suites / 61 tests，无失败、错误或跳过，不代替当前提交的结果或游戏内验收。Kotlin 生产代码统一使用 Gradle 构建，旧 `compile_check.py --package` 的纯 javac 流程不是当前发布入口。
 
 产物在 `build/libs/`；两个版本的文件名可能相同，下一轮 clean 前分别归档 jar 和测试 XML，避免覆盖。玩家安装时选择对应版本的 jar，并安装上表声明的外部依赖。客户端开发验收使用模块下 `run`，完整归档及门禁步骤见 [Loom 测试操作卡](../docs/superpowers/handoffs/2026-11-24-loom-test-runbook.md)。
 

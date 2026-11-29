@@ -59,7 +59,7 @@ python tools/clienttest.py errors
 
 ## 4. 可选桌宠观测
 
-本轮游戏侧验收中桌宠为 N/A，沿用用户决定。未来需要联调时，先独立启动桌宠项目的 `main.py`（工作目录为该项目，使用其 Python 环境；后台启动使用隐藏窗口），确认本机 `127.0.0.1:21420` 监听并记录 `logs/maid_link.log` 起点。再通过上述 Loom 单机客户端进入测试世界，不用独立服务器代替玩家联调。
+2026-11-28 的游戏侧验收未运行桌宠。需要联调时，按 [桌宠配置与握手](../../../SmartMaid/DESIGN_AI_INTERFACE.md#133-配置) 显式启用需要测试的通道，使用非空共享 token 和返回 `hello_ack.ok: true` 的桌宠服务；归档日志前移除 token。先独立启动桌宠项目的 `main.py`（工作目录为该项目，使用其 Python 环境；后台启动使用隐藏窗口），确认本机 `127.0.0.1:21420` 监听并记录 `logs/maid_link.log` 起点。再通过上述 Loom 单机客户端进入测试世界，不用独立服务器代替玩家联调。
 
 记录本轮至少两个遥测窗口、游戏日志“开始上报感知”和桌宠侧 WebSocket/遥测接收记录。归档 `run/deskpet/maid/*.jsonl`、游戏日志与桌宠日志本轮增量；已有遥测文件的总数不能当成本轮窗口数。需要调资源或日志时可独立使用保留的 `tools/maid_monitor.ps1`。必测但桌宠不可用时记录阻断，不写 PASS。
 
@@ -76,7 +76,11 @@ git diff --cached --check
 git diff --check main...HEAD
 ```
 
-当前基线为双版本各 **15 suites / 61 tests / 0 failures/errors/skips**（2026-11-28；此前 7 suites / 37 tests 已过时，新增测试须说明计数变化）；静态 A/B/C 通过、PAL 0 fatal/0 warning、209 个依赖成员匹配。这里 `verify_all.py --series` 是静态工具的版本选择，与客户端 gameDir 规则不同。构建成功不等于 26.3 游戏输入已经验证。当前范围与门禁结果见 [迁移状态](../../../SmartMaid/KOTLIN_MIGRATION_STATUS.md) 和 [2026-11-28 可用性验收报告](2026-11-28-usability-validation-report.md)；不自动合并。
+当前 PR 用 [SmartMaid 构建工作流](../../../.github/workflows/smartmaid-build.yml) 做双版本冷构建（不加 `--offline`）；本地只有缓存齐全时才加 `--offline`。记录 `git rev-parse HEAD`、JDK 和 Wrapper 版本；两条完整构建命令都加 `dependencyInsight --configuration runtimeClasspath --dependency net.fabricmc:fabric-loader`，保存实际解析的 Loader。Windows 使用 `gradlew.bat`，Linux 使用 `bash ./gradlew`。日志使用 Bash `tee` 时先开 `set -o pipefail`。
+
+每个版本构建后，从模块目录运行 `python -B tools/verify_build_artifacts.py 26.2 --checksum-file build/SHA256SUMS`（另一版本传 `26.3`）。在下一次 `clean` 前按版本归档 `build/libs/`、`build/test-results/test/`、`build/SHA256SUMS`、Gradle 日志和校验输出。记录实际套数、用例数及新增回归，要求 0 failures/errors/skips。`verify_all.py --series` 仅是旧静态工具的版本选择，不替代构建或客户端 gameDir 规则。构建成功不证明 26.3 游戏输入已验证。
+
+历史：2026-11-28（生产/JUnit 基线 `ae0d558`）双版本各 **15 suites / 61 tests / 0 failures/errors/skips**；静态 A/B/C 通过、PAL 0 fatal/0 warning、209 个依赖成员匹配。原实机队列 FAIL 原样保留在 [2026-11-28 可用性验收报告](2026-11-28-usability-validation-report.md#2-262-合成旧布局恢复通过队列持续有边界)。当前范围见 [迁移状态](../../../SmartMaid/KOTLIN_MIGRATION_STATUS.md)；不自动合并。
 
 ## 6. 接续开发
 

@@ -2,7 +2,7 @@
 
 ## 当前状态（2026-11-28）
 
-最新验收见 [2026-11-28 可用性验收报告](../docs/superpowers/handoffs/2026-11-28-usability-validation-report.md)：26.2/26.3 双版本各 15 suites / 61 tests / 0 failures/errors/skips；Task 2 的存档迁移、最新快照优先和复制失败只读回退均有独立 26.2 实机证据。Task 3 仍因缺少私有非 OP 第二角色 **BLOCKED**，Task 4 未启用。历史 N1/N2、N3、P3 证据见 [N1/N2 验证报告](../docs/superpowers/handoffs/2026-11-26-n1-n2-validation-report.md)、[N3 复核报告](../docs/superpowers/handoffs/2026-11-26-n3-merge-material-review.md)、[P3 标定记录](../docs/superpowers/handoffs/2026-11-26-p3-jump-calibration-baseline.md)。
+当前 PR 构建与取证见 [Loom 测试操作卡](../docs/superpowers/handoffs/2026-11-24-loom-test-runbook.md) 和 [构建工作流](../.github/workflows/smartmaid-build.yml)；按实际检出的提交记录，不能用历史计数代替本轮结果。[2026-11-28 可用性验收报告](../docs/superpowers/handoffs/2026-11-28-usability-validation-report.md)（生产/JUnit 基线 `ae0d558`）保留历史证据：26.2/26.3 双版本各 15 suites / 61 tests / 0 failures/errors/skips；Task 2 的存档迁移、最新快照优先和复制失败只读回退均有独立 26.2 实机证据。Task 3 仍因缺少私有非 OP 第二角色 **BLOCKED**，Task 4 未启用。历史 N1/N2、N3、P3 证据见 [N1/N2 验证报告](../docs/superpowers/handoffs/2026-11-26-n1-n2-validation-report.md)、[N3 复核报告](../docs/superpowers/handoffs/2026-11-26-n3-merge-material-review.md)、[P3 标定记录](../docs/superpowers/handoffs/2026-11-26-p3-jump-calibration-baseline.md)。
 
 ## 历史里程碑（2026-11-26 当时）
 
