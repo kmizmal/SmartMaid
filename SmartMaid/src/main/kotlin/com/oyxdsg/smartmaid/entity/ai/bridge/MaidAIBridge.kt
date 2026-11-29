@@ -259,9 +259,9 @@ object MaidAIBridge {
             }
             "promote" -> {
                 // 长期项「设为当前」：可打断短期（当前项 PAUSED 降位保留）
-                val t = manager.queue().promote(strParam(params, "id"))
+                val t = manager.promoteTask(strParam(params, "id"))
                 if (t == null) {
-                    MaidCommandResult.fail(id, "未找到长期任务: " + strParam(params, "id"))
+                    MaidCommandResult.fail(id, "未找到或无法启动长期任务: " + strParam(params, "id"))
                 } else {
                     result.addProperty("promoted", t.id())
                     MaidCommandResult.ok(id, "done", "promote", result)
@@ -276,7 +276,7 @@ object MaidAIBridge {
                 }
             }
             "remove" -> {
-                if (manager.queue().remove(queueKind(params), strParam(params, "id"))) {
+                if (manager.removeQueued(queueKind(params), strParam(params, "id"))) {
                     MaidCommandResult.ok(id, "done", "remove", result)
                 } else {
                     MaidCommandResult.fail(id, "未找到任务: " + strParam(params, "id"))
@@ -298,7 +298,7 @@ object MaidAIBridge {
                 }
             }
             "clear" -> {
-                manager.queue().clear(queueKind(params))
+                manager.clearQueued(queueKind(params))
                 MaidCommandResult.ok(id, "done", "clear", result)
             }
             "resume" -> {

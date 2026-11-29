@@ -22,7 +22,22 @@ import kotlin.math.max
  * 与现有 Goal 协作、战斗优先级、双队列、去重互斥语义与 Java 原版保持一致；
  * Java 侧可见 API（构造器 / public 方法 / static 常量 / EnqueueResult 字段）均保留。
  */
-open class MaidTaskManager(private val maid: SmartMaidEntity?) {
+open class MaidTaskManager internal constructor(
+    private val maid: SmartMaidEntity?, private val driver: TaskDriver?
+) {
+    constructor(maid: SmartMaidEntity?) : this(maid, maid?.let { entity ->
+        object : TaskDriver {
+            override fun canStart(task: MaidAITask) = task.canStart(entity)
+            override fun start(task: MaidAITask) = task.start(entity)
+            override fun tick(task: MaidAITask) = task.tick(entity)
+        }
+    })
+
+    internal interface TaskDriver {
+        fun canStart(task: MaidAITask): Boolean
+        fun start(task: MaidAITask)
+        fun tick(task: MaidAITask)
+    }
 
     private val queue = MaidTaskQueue()
     /** 排队项 id → 运行时任务对象（挂起保留；持久化时改用 cmd+params 重建）。 */
@@ -48,6 +63,20 @@ open class MaidTaskManager(private val maid: SmartMaidEntity?) {
 
     /** 任务队列（只读访问 + 供菜单/协议读取快照）。 */
     open fun queue(): MaidTaskQueue = this.queue
+
+    fun promoteTask(id: String): QueuedTask? {
+        val target = this.queue.longItems().firstOrNull { it.id() == id } ?: return null
+        if (this.runtimeTasks[id] == null || (driver == null && id !in this.startedIds)) return null
+        if (this.maid?.let { it.isCombatActive() || it.isOrderedToSit || !it.isAlive } == true) return null
+        val previous = this.queue.current()
+        if (previous != null && !isolateTask(this.runtimeTasks[previous.id()], previous) {
+                pauseCurrent(PauseReason.PREEMPTED, degrade = true)
+            }) return null
+        if (this.queue.activate(target, this.gameTick) && startSelected(target, countFailure = false)) return target
+        // A failed explicit promotion must not lose the suspended entry or start unrelated work.
+        if (previous != null && this.queue.activate(previous, this.gameTick)) startSelected(previous)
+        return null
+    }
 
     /** AI 任务是否正在接管行为决策（现有 Goal 据此让路）。队列非空也算忙，避免换项空档抖动。 */
     open fun isAiBusy(): Boolean = !this.queue.isEmpty()
@@ -194,22 +223,20 @@ open class MaidTaskManager(private val maid: SmartMaidEntity?) {
 
     /** 停止指定项（长期「停止」= 永久移除，§4.3）；若该项正在执行则取消当前。 */
     open fun stopTask(id: String?): Boolean {
-        if (id.isNullOrEmpty()) {
-            return false
-        }
-        val cur = this.queue.current()
-        if (cur != null && id == cur.id()) {
-            cancelCurrent()
-            return true
-        }
-        val removed = this.queue.stop(id)
-        if (removed) {
-            val rt = this.runtimeTasks.remove(id)
-            this.startedIds.remove(id)
-            rt?.forceStop(this.maid)
-        }
-        return removed
+        if (id.isNullOrEmpty()) return false
+        val entry = allQueued().firstOrNull { it.id() == id } ?: return false
+        return stopEntries(listOf(entry)) == 1
     }
+
+    fun removeQueued(kind: QueueKind, id: String): Boolean =
+        stopEntries(pending(kind).filter { it.id() == id }) != 0
+
+    fun clearQueued(kind: QueueKind) {
+        stopEntries(pending(kind))
+    }
+
+    private fun pending(kind: QueueKind) =
+        if (kind == QueueKind.SHORT) this.queue.shortItems() else this.queue.longItems()
 
     /** 暂停当前项（USER 原因）并回队首（协议 op:pauseCurrent）。 */
     open fun pauseCurrent(): Boolean {
@@ -242,32 +269,22 @@ open class MaidTaskManager(private val maid: SmartMaidEntity?) {
 
     /** 整组停止（协议 op:stopGroup，§8.5）：移除该 groupId 的全部项（含正在执行的）。 */
     open fun stopGroup(groupId: String?): Int {
-        if (groupId.isNullOrEmpty()) {
-            return 0
+        if (groupId.isNullOrEmpty()) return 0
+        return stopEntries(allQueued().filter { groupId == it.groupId() })
+    }
+
+    private fun stopEntries(entries: List<QueuedTask>): Int {
+        // Detach the entire matching set before any callback can enqueue more work.
+        val removed = entries.mapNotNull { entry ->
+            val detached = if (this.queue.current() === entry) this.queue.cancelCurrent()
+                else this.queue.remove(entry.queue(), entry.id())
+            if (!detached) return@mapNotNull null
+            val task = this.runtimeTasks.remove(entry.id())
+            val started = this.startedIds.remove(entry.id())
+            entry to task.takeIf { started }
         }
-        var n = 0
-        val cur = this.queue.current()
-        if (cur != null && groupId == cur.groupId()) {
-            cancelCurrent()
-            n++
-        }
-        for (t in this.queue.shortItems()) {
-            if (groupId == t.groupId()) {
-                this.runtimeTasks.remove(t.id())
-                this.startedIds.remove(t.id())
-                this.queue.remove(QueueKind.SHORT, t.id())
-                n++
-            }
-        }
-        for (t in this.queue.longItems()) {
-            if (groupId == t.groupId()) {
-                this.runtimeTasks.remove(t.id())
-                this.startedIds.remove(t.id())
-                this.queue.remove(QueueKind.LONG, t.id())
-                n++
-            }
-        }
-        return n
+        for ((entry, task) in removed) stopSafely(task, entry)
+        return removed.size
     }
 
     /** 记录一次失败：连续 2 项失败 → 放弃该队列（§十一）。 */
@@ -290,12 +307,7 @@ open class MaidTaskManager(private val maid: SmartMaidEntity?) {
     }
 
     private fun clearFailedQueue(kind: QueueKind) {
-        val abandoned = if (kind == QueueKind.SHORT) this.queue.shortItems() else this.queue.longItems()
-        this.queue.clear(kind)
-        for (entry in abandoned) {
-            val task = this.runtimeTasks.remove(entry.id())
-            if (this.startedIds.remove(entry.id())) stopSafely(task, entry)
-        }
+        clearQueued(kind)
     }
 
     private fun noteSuccess(kind: QueueKind) {
@@ -310,10 +322,7 @@ open class MaidTaskManager(private val maid: SmartMaidEntity?) {
     private fun cancelCurrent() {
         val cur = this.queue.current() ?: return
         MaidDebug.log("任务取消: " + cur.cmd())
-        val task = this.runtimeTasks.remove(cur.id())
-        this.startedIds.remove(cur.id())
-        if (this.queue.current() === cur) this.queue.cancelCurrent()
-        stopSafely(task, cur)
+        stopEntries(listOf(cur))
     }
 
     private fun stopSafely(task: MaidAITask?, entry: QueuedTask): Boolean {
@@ -328,18 +337,21 @@ open class MaidTaskManager(private val maid: SmartMaidEntity?) {
     }
 
     /** 暂停当前项并回队首（对象保留，不 forceStop、不丢引用）—— 战斗打断用（§五.2 / §六.1）。 */
-    private fun pauseCurrent(reason: PauseReason) {
+    private fun pauseCurrent(reason: PauseReason, degrade: Boolean = false) {
         val cur = this.queue.current() ?: return
         val task = this.runtimeTasks[cur.id()]
         if (task != null) {
             task.onSuspend() // 释放外部资源（如熔炉租约），恢复时重新获取
+            if (this.queue.current() !== cur) return
             if (task is Resumable) {
-                cur.progress = task.saveState() // 参数级快照（§6.2，供持久化/回溯）
+                val saved = task.saveState()
+                if (this.queue.current() !== cur) return
+                cur.progress = saved // 参数级快照（§6.2，供持久化/回溯）
             }
         }
         MaidDebug.log("任务暂停($reason): " + cur.cmd())
         this.ticks = 0
-        this.queue.pauseCurrent(reason, false)
+        this.queue.pauseCurrent(reason, degrade)
     }
 
     /** 资源阻塞：暂停 + 移到本队列队尾（不占队头，让能跑的项先跑，§8.8b）。 */
@@ -384,10 +396,10 @@ open class MaidTaskManager(private val maid: SmartMaidEntity?) {
         }
 
         this.ticks++
-        val maid = this.maid ?: return
+        val runtime = this.driver ?: return
         var finished = false
         executeTaskTick(task, cur) {
-            task.tick(maid)
+            runtime.tick(task)
             if (this.queue.current() !== cur) return@executeTaskTick
             // 资源阻塞（如无空闲熔炉）：暂停 + 让出队头，等资源空出再恢复（§8.8b）
             if (task.isBlocked() && !task.isDone()) {
@@ -457,10 +469,10 @@ open class MaidTaskManager(private val maid: SmartMaidEntity?) {
     internal fun hasRuntimeTask(id: String): Boolean = this.runtimeTasks.containsKey(id)
 
     internal fun executeTaskTick(task: MaidAITask, cur: QueuedTask, action: () -> Unit) {
-        if (!isolateTask(task, cur, action)) startNextLoop()
+        if (!isolateTask(task, cur, action = action)) startNextLoop()
     }
 
-    private inline fun isolateTask(task: MaidAITask?, cur: QueuedTask, action: () -> Unit): Boolean {
+    private inline fun isolateTask(task: MaidAITask?, cur: QueuedTask, countFailure: Boolean = true, action: () -> Unit): Boolean {
         try {
             action()
             return true
@@ -472,7 +484,7 @@ open class MaidTaskManager(private val maid: SmartMaidEntity?) {
                 stopSafely(task, cur)
                 if (this.queue.current() === cur) {
                     this.queue.finishCurrent(State.FAILED, "任务异常: " + (cause.message ?: cause.javaClass.simpleName))
-                    noteFail(cur.queue())
+                    if (countFailure) noteFail(cur.queue())
                 }
             }
             return false
@@ -493,56 +505,51 @@ open class MaidTaskManager(private val maid: SmartMaidEntity?) {
      */
     private fun startNextLoop() {
         while (this.queue.current() == null) {
-            val next = this.queue.peekNext() ?: return
-            this.queue.startNext(this.gameTick)
-            val task = this.runtimeTasks[next.id()]
-            if (task == null) {
-                MaidDebug.log("运行时任务缺失，跳过: " + next.cmd())
-                this.queue.finishCurrent(State.SKIPPED, "运行时任务缺失")
-                noteFail(next.queue())
-                continue
-            }
-            val resumed = this.startedIds.contains(next.id())
-            if (!resumed) {
-                next.runAttempts = next.runAttempts() + 1
-                // 不可接续任务重跑超限 → 跳过（§十一）
-                if (task !is Resumable && next.runAttempts() > MAX_ATTEMPTS) {
-                    MaidDebug.log("重跑超限，跳过: " + next.cmd())
-                    this.runtimeTasks.remove(next.id())
-                    this.queue.finishCurrent(State.SKIPPED, "重跑超限")
-                    noteFail(next.queue())
-                    continue
-                }
-                val m = this.maid ?: return
-                var canStart = false
-                if (!isolateTask(task, next) { canStart = task.canStart(m) }) continue
-                if (!canStart) {
-                    MaidDebug.log("跳过无法开始的任务: " + next.cmd())
-                    this.runtimeTasks.remove(next.id())
-                    this.queue.finishCurrent(State.SKIPPED, "前置条件不满足")
-                    noteFail(next.queue())
-                    continue
-                }
-                this.lastToken = null
-                this.noProgressTicks = 0
-                this.ticks = 0
-                if (!isolateTask(task, next) {
-                        task.start(m)
-                        this.startedIds.add(next.id())
-                        // 跨会话回溯：有快照且环境校验通过才恢复（§6.2）。
-                        val progress = next.progress()
-                        if (progress != null && task is Resumable && task.validateState(m, progress)) {
-                            task.restoreState(progress)
-                        }
-                    }) continue
-                MaidDebug.log("任务开始: " + task.taskId() + " (" + next.queue() + ")")
-            } else {
-                // 恢复：对象完整，直接接着 tick（挂起期间未销毁）
-                this.ticks = 0
-                MaidDebug.log("任务恢复: " + task.taskId() + " (" + next.queue() + ")")
-            }
-            return
+            val next = this.queue.startNext(this.gameTick) ?: return
+            if (startSelected(next)) return
         }
+    }
+
+    private fun startSelected(entry: QueuedTask, countFailure: Boolean = true): Boolean {
+        val id = entry.id()
+        fun stillCurrent() = this.queue.current() === entry
+        fun skip(reason: String): Boolean {
+            if (stillCurrent()) {
+                forgetRuntime(entry)
+                this.queue.finishCurrent(State.SKIPPED, reason)
+                MaidDebug.log("跳过任务: ${entry.cmd()} — $reason")
+                if (countFailure) noteFail(entry.queue())
+            }
+            return false
+        }
+        val task = this.runtimeTasks[id] ?: return skip("运行时任务缺失")
+        if (id in this.startedIds) {
+            this.ticks = 0
+            MaidDebug.log("任务恢复: ${entry.cmd()} (${entry.queue()})")
+            return true
+        }
+        entry.runAttempts = entry.runAttempts() + 1
+        if (task !is Resumable && entry.runAttempts() > MAX_ATTEMPTS) return skip("重跑超限")
+        val runtime = this.driver ?: return false
+        var canStart = false
+        if (!isolateTask(task, entry, countFailure) { canStart = runtime.canStart(task) } || !stillCurrent()) return false
+        if (!canStart) return skip("前置条件不满足")
+        this.lastToken = null
+        this.noProgressTicks = 0
+        this.ticks = 0
+        if (!isolateTask(task, entry, countFailure) {
+                // If start re-enters cancel, it already owns the cleanup for this runtime.
+                this.startedIds.add(id)
+                runtime.start(task)
+                if (!stillCurrent()) return@isolateTask
+                val progress = entry.progress()
+                val m = this.maid
+                if (m != null && progress != null && task is Resumable && task.validateState(m, progress) && stillCurrent()) {
+                    task.restoreState(progress)
+                }
+            } || !stillCurrent()) return false
+        MaidDebug.log("任务开始: ${entry.cmd()} (${entry.queue()})")
+        return true
     }
 
     // ---------- 去重辅助（Q6） ----------
@@ -570,14 +577,7 @@ open class MaidTaskManager(private val maid: SmartMaidEntity?) {
 
     /** 移除一个已存在的项（可能是 current）：清运行时对象并 forceStop。 */
     private fun dropExisting(task: QueuedTask) {
-        if (task === this.queue.current()) {
-            cancelCurrent()
-            return
-        }
-        val rt = this.runtimeTasks.remove(task.id())
-        this.startedIds.remove(task.id())
-        rt?.forceStop(this.maid)
-        this.queue.remove(task.queue(), task.id())
+        stopEntries(listOf(task))
     }
 
     private fun pruneRecent() {

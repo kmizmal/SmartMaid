@@ -66,10 +66,15 @@ class MaidTaskManagerExceptionTest {
 
     @Test
     fun `cancel still marks current cancelled when forceStop fails`() {
-        val manager = MaidTaskManager(null)
+        val manager = MaidTaskManager(null, object : MaidTaskManager.TaskDriver {
+            override fun canStart(task: MaidAITask) = true
+            override fun start(task: MaidAITask) = Unit
+            override fun tick(task: MaidAITask) = Unit
+        })
         val boom = FakeTask("boom", stopThrows = true)
         manager.add(boom, "mine")
-        val current = manager.queue().startNext(0)!!
+        manager.tick()
+        val current = manager.queue().current()!!
         manager.cancel()
         assertTrue(boom.forceStopped)
         assertEquals(State.CANCELLED, current.state)
