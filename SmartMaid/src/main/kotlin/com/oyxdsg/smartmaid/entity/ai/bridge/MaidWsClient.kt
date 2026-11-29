@@ -407,15 +407,17 @@ object MaidWsClient {
     private fun dispatch(srv: MinecraftServer, ws: WebSocket, text: String) {
         if (server !== srv || socket !== ws || !open) return
         if (!refreshConfig() || socket !== ws) return
-        val msg: JsonObject
-        try {
-            msg = JsonParser.parseString(text).asJsonObject
-        } catch (e: Exception) {
-            MaidDebug.log("桌宠下发了非法 JSON: " + e)
-            return
-        }
-        val type = msg.get("type")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString ?: return
+        val msg = MaidBridgeInput.parseObject(text) ?: return
+        val type = MaidBridgeInput.string(msg.get("type")) ?: return
         if (!handshaken && !MaidWsPolicy.allowsBeforeHandshake(type)) return
+        try {
+            dispatchMessage(type, msg)
+        } catch (e: Exception) {
+            SmartMaid.LOGGER.warn("桌宠消息处理失败 ({})", e.javaClass.simpleName)
+        }
+    }
+
+    private fun dispatchMessage(type: String, msg: JsonObject) {
         when (type) {
             "hello_ack" -> {
                 if (!MaidWsPolicy.isHandshakeAccepted(msg)) {
@@ -455,21 +457,20 @@ object MaidWsClient {
             "speak" -> handleSpeak(msg)
             "chat_reply" -> handleChatReply(msg)
             "animation" -> handleAnimation(msg)
-            else -> MaidDebug.log("桌宠下发了未知消息类型: " + type)
+            else -> MaidDebug.log("桌宠下发了未知消息类型")
         }
     }
 
     private fun handleCommand(msg: JsonObject) {
         if (!handshaken) return
-        val maid = resolveMaid(str(msg, "maid", ""))
-        if (maid == null) {
-            SmartMaid.LOGGER.warn("桌宠指令找不到目标女仆: {}", msg)
-            reply(null, MaidCommandResult.fail(str(msg, "id", "ws"), "未找到目标女仆"))
-            return
-        }
-        val result = MaidAIBridge.execute(maid, toCommandJson(msg))
-        MaidDebug.log("桌宠指令 → " + result.toJson())
-        reply(maid, result)
+        var selected: SmartMaidEntity? = null
+        val result = MaidBridgeInput.wsCommand(msg) { selector, request ->
+            val maid = resolveMaid(selector)
+            selected = maid
+            if (maid == null) MaidCommandResult.fail(request.get("id").asString, "未找到目标女仆")
+            else MaidAIBridge.executeValidated(maid, request)
+        } ?: return
+        reply(selected, result)
     }
 
     private fun reply(maid: SmartMaidEntity?, result: MaidCommandResult) {
@@ -483,83 +484,31 @@ object MaidWsClient {
     }
 
     /** 把桌宠消息转成 [MaidAIBridge] 认的标准指令 JSON（支持 json 字段直接透传） */
-    private fun toCommandJson(msg: JsonObject): String {
-        if (msg.has("json") && msg.get("json").isJsonPrimitive) {
-            return msg.get("json").asString
-        }
-        val req = JsonObject()
-        req.addProperty("id", str(msg, "id", "ws-" + System.currentTimeMillis()))
-        req.addProperty("cmd", str(msg, "cmd", ""))
-        req.add("params", if (msg.has("params") && msg.get("params").isJsonObject)
-            msg.getAsJsonObject("params") else JsonObject())
-        if (msg.has("cancel_previous") && msg.get("cancel_previous").isJsonPrimitive) {
-            req.addProperty("cancel_previous", msg.get("cancel_previous").asBoolean)
-        }
-        if (msg.has("persist") && msg.get("persist").isJsonPrimitive) {
-            req.addProperty("persist", msg.get("persist").asBoolean)
-        }
-        // N1/Q4/Q6：转发队列相关字段（桌宠语音线带 priority:"owner" → 主人 P2；展开多项带 group）
-        if (msg.has("queue") && msg.get("queue").isJsonPrimitive) {
-            req.addProperty("queue", msg.get("queue").asBoolean)
-        }
-        if (msg.has("priority") && msg.get("priority").isJsonPrimitive) {
-            req.addProperty("priority", msg.get("priority").asString)
-        }
-        if (msg.has("long_term") && msg.get("long_term").isJsonPrimitive) {
-            req.addProperty("long_term", msg.get("long_term").asBoolean)
-        }
-        if (msg.has("group") && !msg.get("group").isJsonNull) {
-            req.addProperty("group", msg.get("group").asString)
-        }
-        if (msg.has("group_label") && !msg.get("group_label").isJsonNull) {
-            req.addProperty("group_label", msg.get("group_label").asString)
-        }
-        return req.toString()
-    }
-
     private fun handleSpeak(msg: JsonObject) {
-        val maid = resolveMaid(str(msg, "maid", ""))
-        val text = str(msg, "text", "")
-        if (maid == null || text.isEmpty()) {
-            return
-        }
-        val ticks = if (msg.has("ticks") && msg.get("ticks").isJsonPrimitive)
-            msg.get("ticks").asInt else 80
+        val selector = MaidBridgeInput.maidSelector(msg) ?: return
+        val text = MaidBridgeInput.string(msg.get("text"))?.takeIf { it.isNotEmpty() } ?: return
+        val ticks = if (msg.has("ticks")) MaidBridgeInput.integer(msg.get("ticks")) ?: return else 80
+        val maid = resolveMaid(selector) ?: return
         maid.showBubble(Component.literal(text), ticks)
-        MaidDebug.log("桌宠气泡: " + text)
     }
 
     /** AI 对话回复：头顶气泡 + 主人聊天栏回显。 */
     private fun handleChatReply(msg: JsonObject) {
-        val maid = resolveMaid(str(msg, "maid", ""))
-        val text = str(msg, "text", "")
-        if (text.isEmpty()) {
-            return
-        }
-        if (maid != null) {
-            val ticks = max(60, min(200, text.length * 10))
-            maid.showBubble(Component.literal(text), ticks)
-            val owner = maid.owner
-            if (owner is ServerPlayer) {
-                owner.sendSystemMessage(Component.literal("女仆：" + text))
-            }
-        }
-        MaidDebug.log("AI 回复: " + text)
+        val selector = MaidBridgeInput.maidSelector(msg) ?: return
+        val text = MaidBridgeInput.string(msg.get("text"))?.takeIf { it.isNotEmpty() } ?: return
+        val maid = resolveMaid(selector) ?: return
+        val ticks = max(60, min(200, text.length * 10))
+        maid.showBubble(Component.literal(text), ticks)
+        val owner = maid.owner
+        if (owner is ServerPlayer) owner.sendSystemMessage(Component.literal("女仆：" + text))
     }
 
     private fun handleAnimation(msg: JsonObject) {
-        val maid = resolveMaid(str(msg, "maid", "")) ?: return
-        val id: Int
-        if (msg.has("id") && msg.get("id").isJsonPrimitive) {
-            id = msg.get("id").asInt
-        } else {
-            val resolved = animId(str(msg, "name", ""))
-            if (resolved == null) {
-                MaidDebug.log("桌宠动画名未知: " + str(msg, "name", ""))
-                return
-            }
-            id = resolved
-        }
+        val selector = MaidBridgeInput.maidSelector(msg) ?: return
+        val id = if (msg.has("id")) MaidBridgeInput.integer(msg.get("id"))
+            else MaidBridgeInput.string(msg.get("name"))?.let(::animId)
+        if (id == null) return
+        val maid = resolveMaid(selector) ?: return
         maid.setDebugAnim(id)
         MaidDebug.log("桌宠动画 → id " + id)
     }
@@ -574,7 +523,7 @@ object MaidWsClient {
                 val uuid = UUID.fromString(uuidText)
                 return alive.firstOrNull { it.uuid == uuid }
             } catch (e: IllegalArgumentException) {
-                MaidDebug.log("桌宠给的 maid id 不是合法 UUID: " + uuidText)
+                MaidDebug.log("桌宠给的 maid id 不是合法 UUID")
             }
             return null
         }
@@ -622,9 +571,6 @@ object MaidWsClient {
         return animIds!![name.lowercase()]
     }
 
-    private fun str(o: JsonObject, key: String, def: String): String {
-        return if (o.has(key) && !o.get(key).isJsonNull) o.get(key).asString else def
-    }
 
     /** 每女仆的通道状态 */
     private class Channel {

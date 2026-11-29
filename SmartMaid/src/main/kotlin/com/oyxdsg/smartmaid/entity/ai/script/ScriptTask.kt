@@ -468,8 +468,24 @@ open class ScriptTask(script: JsonObject) : MaidAITask("script") {
                 ?: return "script 缺少 steps 数组"
             if (steps.size() !in 1..MAX_SCRIPT_STEPS) return "script steps 数量必须在 1..$MAX_SCRIPT_STEPS"
             validateLimit(script, "max_steps", MAX_STEPS_LIMIT)?.let { return it }
+            if (!strings(script, "name", "fail")) return "script 的 name/fail 必须是字符串"
+            if (!objectField(script, "vars")) return "script 的 vars 必须是对象"
+            val report = script.get("report_each")
+            if (report != null && (!report.isJsonPrimitive || !report.asJsonPrimitive.isBoolean)) {
+                return "script 的 report_each 必须是布尔值"
+            }
             return StepValidation().validateSteps(steps, 0)
         }
+
+        private fun strings(obj: JsonObject, vararg keys: String): Boolean = keys.all { key ->
+            obj.get(key)?.let { it.isJsonPrimitive && it.asJsonPrimitive.isString } ?: true
+        }
+
+        private fun objectField(obj: JsonObject, key: String): Boolean = obj.get(key)?.isJsonObject ?: true
+
+        private fun validCondition(obj: JsonObject, key: String): Boolean = obj.get(key)?.let {
+            it.isJsonObject && strings(it.asJsonObject, "var", "op")
+        } ?: true
 
         private class StepValidation {
             private var remaining = MAX_SCRIPT_STEPS
@@ -479,11 +495,21 @@ open class ScriptTask(script: JsonObject) : MaidAITask("script") {
                 if (steps.size() > remaining) return "脚本总步骤数量超过上限 $MAX_SCRIPT_STEPS"
                 remaining -= steps.size()
                 for (element in steps) {
-                    if (!element.isJsonObject) continue
+                    if (!element.isJsonObject) return "script 的 step 必须是对象"
                     val step = element.asJsonObject
+                    if (!strings(step, "cmd", "as", "assign", "expr")) return "script 的 cmd/as/assign/expr 必须是字符串"
+                    if (!objectField(step, "params")) return "script 的 params 必须是对象"
+                    if (step.get("cmd")?.asString == "script") return "脚本不允许嵌套 script"
+                    if (!validCondition(step, "if")) return "script 的 if 条件格式无效"
+                    step.get("terminate")?.let { raw ->
+                        if (!raw.isJsonObject || !strings(raw.asJsonObject, "reason") || !objectField(raw.asJsonObject, "result")) {
+                            return "script 的 terminate 格式无效"
+                        }
+                    }
                     step.get("loop")?.let { raw ->
                         if (!raw.isJsonObject) return "loop 必须是对象"
                         val loop = raw.asJsonObject
+                        if (!validCondition(loop, "while")) return "script 的 loop.while 条件格式无效"
                         validateLimit(loop, "max_iter", MAX_ITER_LIMIT, "loop.max_iter")?.let { return it }
                         validateChildSteps(loop.get("body"), "loop.body", depth)?.let { return it }
                     }

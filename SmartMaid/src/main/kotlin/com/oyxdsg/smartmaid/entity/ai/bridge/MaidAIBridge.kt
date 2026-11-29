@@ -3,8 +3,6 @@ package com.oyxdsg.smartmaid.entity.ai.bridge
 import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
-import com.google.gson.JsonParser
-import com.google.gson.JsonSyntaxException
 import com.oyxdsg.smartmaid.entity.SmartMaidEntity
 import com.oyxdsg.smartmaid.entity.ai.MaidActions
 import com.oyxdsg.smartmaid.entity.ai.craft.CraftExecutor
@@ -64,14 +62,13 @@ object MaidAIBridge {
      * @return 回执（从未返回 null；JSON 非法/参数错误/前置不满足均返回失败回执）
      */
     @JvmStatic
-    fun execute(maid: SmartMaidEntity, json: String): MaidCommandResult {
-        val req: JsonObject = try {
-            JsonParser.parseString(json).asJsonObject
-        } catch (e: JsonSyntaxException) {
-            return MaidCommandResult.fail("?", "JSON 解析失败: " + e.message)
-        } catch (e: IllegalStateException) {
-            return MaidCommandResult.fail("?", "JSON 解析失败: " + e.message)
-        }
+    fun execute(maid: SmartMaidEntity, json: String): MaidCommandResult =
+        withCommandInput(json) { req -> executeValidated(maid, req) }
+
+    internal fun withCommandInput(json: String, action: (JsonObject) -> MaidCommandResult): MaidCommandResult =
+        MaidBridgeInput.formCommand(json, action)
+
+    internal fun executeValidated(maid: SmartMaidEntity, req: JsonObject): MaidCommandResult {
         val id = if (req.has("id")) req.get("id").asString else "cmd"
         val cmd = if (req.has("cmd")) req.get("cmd").asString else ""
         val params = if (req.has("params") && req.get("params").isJsonObject) req.getAsJsonObject("params") else JsonObject()
@@ -618,8 +615,10 @@ object MaidAIBridge {
                 return base
             }
             return try {
-                base + rest.toInt()
+                Math.addExact(base, rest.toInt())
             } catch (_: NumberFormatException) {
+                null
+            } catch (_: ArithmeticException) {
                 null
             }
         }
