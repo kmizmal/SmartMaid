@@ -1,8 +1,8 @@
 # Kotlin migration — 当前状态与历史记录
 
-## 当前状态（2026-11-28）
+## 当前状态（2026-11-29）
 
-当前 PR 构建与取证见 [Loom 测试操作卡](../docs/superpowers/handoffs/2026-11-24-loom-test-runbook.md) 和 [构建工作流](../.github/workflows/smartmaid-build.yml)；按实际检出的提交记录，不能用历史计数代替本轮结果。[2026-11-28 可用性验收报告](../docs/superpowers/handoffs/2026-11-28-usability-validation-report.md)（生产/JUnit 基线 `ae0d558`）保留历史证据：26.2/26.3 双版本各 15 suites / 61 tests / 0 failures/errors/skips；Task 2 的存档迁移、最新快照优先和复制失败只读回退均有独立 26.2 实机证据。Task 3 仍因缺少私有非 OP 第二角色 **BLOCKED**，Task 4 未启用。历史 N1/N2、N3、P3 证据见 [N1/N2 验证报告](../docs/superpowers/handoffs/2026-11-26-n1-n2-validation-report.md)、[N3 复核报告](../docs/superpowers/handoffs/2026-11-26-n3-merge-material-review.md)、[P3 标定记录](../docs/superpowers/handoffs/2026-11-26-p3-jump-calibration-baseline.md)。
+PR #1 本地修复候选 `394818096105cc70d6e146ff8e374525bf48d015` 的 A–F 取证见 [2026-11-29 修复计划验收记录](../docs/superpowers/handoffs/2026-11-29-pr1-review-fixes-report.md)：26.2/26.3 本机 clean build 均为 23 suites / 133 tests / 0 failures/errors/skips，最终 JAR 哈希和 loopback 专服启动记录均已归档。候选仍只在本地 `fix/pr1-review`，PR 远端 head 未变、无 hosted checks；客户端/真实玩家、非 OP 权限、真实旧档迁移仍按报告标为 BLOCKED/NOT RUN，不能以本机测试替代。 [Loom 测试操作卡](../docs/superpowers/handoffs/2026-11-24-loom-test-runbook.md) 与 [构建工作流](../.github/workflows/smartmaid-build.yml) 是后续复跑入口。下方 [2026-11-28 可用性验收报告](../docs/superpowers/handoffs/2026-11-28-usability-validation-report.md)（生产/JUnit 基线 `ae0d558`）继续保留历史证据：26.2/26.3 双版本各 15 suites / 61 tests / 0 failures/errors/skips；Task 2 的存档迁移、最新快照优先和复制失败只读回退有当时独立 26.2 实机证据。历史 N1/N2、N3、P3 证据见 [N1/N2 验证报告](../docs/superpowers/handoffs/2026-11-26-n1-n2-validation-report.md)、[N3 复核报告](../docs/superpowers/handoffs/2026-11-26-n3-merge-material-review.md)、[P3 标定记录](../docs/superpowers/handoffs/2026-11-26-p3-jump-calibration-baseline.md)。
 
 ## 历史里程碑（2026-11-26 当时）
 

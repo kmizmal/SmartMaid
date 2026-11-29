@@ -76,7 +76,7 @@ git diff --cached --check
 git diff --check main...HEAD
 ```
 
-当前 PR 用 [SmartMaid 构建工作流](../../../.github/workflows/smartmaid-build.yml) 做双版本冷构建（不加 `--offline`）；本地只有缓存齐全时才加 `--offline`。记录 `git rev-parse HEAD`、JDK 和 Wrapper 版本；两条完整构建命令都加 `dependencyInsight --configuration runtimeClasspath --dependency net.fabricmc:fabric-loader`，保存实际解析的 Loader。Windows 使用 `gradlew.bat`，Linux 使用 `bash ./gradlew`。日志使用 Bash `tee` 时先开 `set -o pipefail`。
+当前 PR 用 [SmartMaid 构建工作流](../../../.github/workflows/smartmaid-build.yml) 做双版本冷构建（不加 `--offline`）；本地只有缓存齐全时才加 `--offline`。记录 `git rev-parse HEAD`、JDK 和 Wrapper 版本；两条完整构建命令都加 `dependencyInsight --configuration runtimeClasspath --dependency net.fabricmc:fabric-loader`，保存实际解析的 Loader。Windows 使用 `gradlew.bat`，Linux 使用 `bash ./gradlew`。日志使用 Bash `tee` 时先开 `set -o pipefail`。PR #1 本地修复候选 checkout `394818096105cc70d6e146ff8e374525bf48d015` 的最终本机记录见 [2026-11-29 修复计划验收记录](2026-11-29-pr1-review-fixes-report.md)；该分支未推送，不能据此声称 hosted workflow 已通过。
 
 每个版本构建后，从模块目录运行 `python -B tools/verify_build_artifacts.py 26.2 --checksum-file build/SHA256SUMS`（另一版本传 `26.3`）。在下一次 `clean` 前按版本归档 `build/libs/`、`build/test-results/test/`、`build/SHA256SUMS`、Gradle 日志和校验输出。记录实际套数、用例数及新增回归，要求 0 failures/errors/skips。`verify_all.py --series` 仅是旧静态工具的版本选择，不替代构建或客户端 gameDir 规则。构建成功不证明 26.3 游戏输入已验证。
 
@@ -84,4 +84,4 @@ git diff --check main...HEAD
 
 ## 6. 接续开发
 
-当前证据见迁移状态顶部；命令执行、权限、真实容器与 P3 跳跃标定已完成，后续战斗与移动安全工作见 [战斗与移动安全阶段计划](../plans/2026-11-27-post-p3-team-plan.md)。本操作卡提供运行方法，不代表后续套件已经实现或通过。
+当前证据入口见[迁移状态](../../../SmartMaid/KOTLIN_MIGRATION_STATUS.md)顶部和 [2026-11-29 PR #1 修复计划验收记录](2026-11-29-pr1-review-fixes-report.md)；计划中的客户端、非 OP/非房主与真实旧档项目仍按该报告标为 BLOCKED/NOT RUN。命令执行、权限、真实容器与 P3 跳跃标定的既有证据保持其原日期，后续战斗与移动安全工作见 [战斗与移动安全阶段计划](../plans/2026-11-27-post-p3-team-plan.md)。本操作卡提供运行方法，不代表后续套件已经实现或通过。

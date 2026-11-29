@@ -141,7 +141,7 @@ $env:JAVA_HOME = '<本机 JDK 25 安装目录>'
 .\gradlew.bat --offline --no-daemon --console=plain clean build '-Pmc_series=26.3' '-Pminecraft_version=26.3' '-Ploader_version=0.19.5' '-Ploom_version=1.18.4' '-Pfabric_api_version=0.161.0+26.3'
 ```
 
-当前双版本构建、Loader 解析、测试和产物取证见 [Loom 操作卡](../docs/superpowers/handoffs/2026-11-24-loom-test-runbook.md#5-构建与门禁) 与 [GitHub Actions 工作流](../.github/workflows/smartmaid-build.yml)。以上是已有依赖缓存时的构建命令；首次下载去掉 `--offline`。2026-11-28 的历史基线（生产/JUnit `ae0d558`）双版本各 15 suites / 61 tests，无失败、错误或跳过，不代替当前提交的结果或游戏内验收。Kotlin 生产代码统一使用 Gradle 构建，旧 `compile_check.py --package` 的纯 javac 流程不是当前发布入口。
+当前双版本构建与 Loader 校验流程见 [Loom 操作卡](../docs/superpowers/handoffs/2026-11-24-loom-test-runbook.md#5-构建与门禁) 与 [GitHub Actions 工作流](../.github/workflows/smartmaid-build.yml)。PR #1 本地修复候选（受测 checkout `394818096105cc70d6e146ff8e374525bf48d015`）的构建、JAR 哈希和隔离专服 smoke 记录见 [2026-11-29 修复计划验收记录](../docs/superpowers/handoffs/2026-11-29-pr1-review-fixes-report.md)；该候选未推送，报告不代表 hosted CI 或游戏内验收。以上是已有依赖缓存时的构建命令；首次下载去掉 `--offline`。2026-11-28 的历史基线（生产/JUnit `ae0d558`）双版本各 15 suites / 61 tests，无失败、错误或跳过，保留为历史记录。Kotlin 生产代码统一使用 Gradle 构建，旧 `compile_check.py --package` 的纯 javac 流程不是当前发布入口。
 
 产物在 `build/libs/`；两个版本的文件名可能相同，下一轮 clean 前分别归档 jar 和测试 XML，避免覆盖。玩家安装时选择对应版本的 jar，并安装上表声明的外部依赖。客户端开发验收使用模块下 `run`，完整归档及门禁步骤见 [Loom 测试操作卡](../docs/superpowers/handoffs/2026-11-24-loom-test-runbook.md)。
 

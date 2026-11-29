@@ -1,6 +1,6 @@
 # SmartMaid 测试体系
 
-更新：2026-11-28。当前 Kotlin 构建/测试入口与 [迁移状态](KOTLIN_MIGRATION_STATUS.md) 一致；完整运行和归档步骤见 [Loom 测试操作卡](../docs/superpowers/handoffs/2026-11-24-loom-test-runbook.md)，最新可用性验收见 [2026-11-28 可用性验收报告](../docs/superpowers/handoffs/2026-11-28-usability-validation-report.md)，N1/N2 本机证据见 [N1/N2 验证报告](../docs/superpowers/handoffs/2026-11-26-n1-n2-validation-report.md)，N3 复核见 [N3 复核报告](../docs/superpowers/handoffs/2026-11-26-n3-merge-material-review.md)。
+更新：2026-11-29。当前 Kotlin 构建/测试入口与 [迁移状态](KOTLIN_MIGRATION_STATUS.md) 一致；完整运行和归档步骤见 [Loom 测试操作卡](../docs/superpowers/handoffs/2026-11-24-loom-test-runbook.md)。PR #1 本地修复候选 checkout `394818096105cc70d6e146ff8e374525bf48d015` 的双版本回归、产物哈希和隔离专服证据见 [2026-11-29 修复计划验收记录](../docs/superpowers/handoffs/2026-11-29-pr1-review-fixes-report.md)；该分支未推送，客户端/玩家验收与托管 CI 仍未完成。历史可用性证据见 [2026-11-28 可用性验收报告](../docs/superpowers/handoffs/2026-11-28-usability-validation-report.md)，N1/N2 本机证据见 [N1/N2 验证报告](../docs/superpowers/handoffs/2026-11-26-n1-n2-validation-report.md)，N3 复核见 [N3 复核报告](../docs/superpowers/handoffs/2026-11-26-n3-merge-material-review.md)。
 
 ## 0 当前执行入口
 
@@ -29,7 +29,7 @@ git diff --cached --check
 git diff --check main...HEAD
 ```
 
-- 当前 PR 的双版本构建与 JUnit 校验入口见 [构建工作流](../.github/workflows/smartmaid-build.yml) 和 [操作卡](../docs/superpowers/handoffs/2026-11-24-loom-test-runbook.md#5-构建与门禁)。从新生成的 XML 统计套数、用例数、失败/错误/跳过及新增回归，不以历史数量验收。2026-11-28（生产/JUnit 基线 `ae0d558`）双版本各 **15 suites / 61 tests / 0 failures/errors/skips**；此前 8/40、7/37、6/33 也都是历史基线。
+- 当前 PR 的双版本构建与 JUnit 校验入口见 [构建工作流](../.github/workflows/smartmaid-build.yml) 和 [操作卡](../docs/superpowers/handoffs/2026-11-24-loom-test-runbook.md#5-构建与门禁)。PR #1 本地候选 checkout `394818096105cc70d6e146ff8e374525bf48d015` 在 2026-11-29 的本机证据为每版 **23 suites / 133 tests / 0 failures/errors/skips**，详见[验收记录](../docs/superpowers/handoffs/2026-11-29-pr1-review-fixes-report.md)；远端 PR 未更新且无 hosted checks，不能把本地结果当成托管 CI。由新生成的 XML 统计套数、用例数、失败/错误/跳过及新增回归，不以历史数量验收。2026-11-28（生产/JUnit 基线 `ae0d558`）双版本各 **15 suites / 61 tests / 0 failures/errors/skips**；此前 8/40、7/37、6/33 也都是历史基线。
 - 双版本 clean build 的完整命令、版本参数及 XML 归档顺序见操作卡。Kotlin 发布包使用 Wrapper；旧纯 javac 的 `compile_check.py --package` 不是当前 Kotlin 编译/打包入口。
 - `SMARTMAID_MC_DIR` 已指向真实 `run`，clienttest 不传 `--series`。静态工具的 `--series 26.2` 是版本选择，需要保留；不能直接把它改为 26.3 就声称完成了该版本的所有静态验证。
 - AutoTest 在单机集成服务器执行：按轮部署至 `run/config/smartmaid/autotest.json`，确认入场和本轮断言后正常退出，不能用旧 done 文件签收。
