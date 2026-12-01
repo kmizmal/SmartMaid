@@ -1,5 +1,7 @@
 package com.oyxdsg.smartmaid.entity
 
+import com.oyxdsg.smartmaid.SmartMaid
+
 import com.oyxdsg.smartmaid.data.MaidDataManager
 import com.oyxdsg.smartmaid.data.MaidSettings
 import com.oyxdsg.smartmaid.entity.SmartMaidEntity.Companion.TELEPORT_FALLBACK_DISTANCE_SQR
@@ -7,6 +9,7 @@ import com.oyxdsg.smartmaid.entity.ai.*
 import com.oyxdsg.smartmaid.entity.ai.bridge.MaidTelemetryWriter
 import com.oyxdsg.smartmaid.entity.ai.bridge.MaidWsClient
 import com.oyxdsg.smartmaid.entity.ai.combat.MaidCombatGoal
+import com.oyxdsg.smartmaid.entity.ai.combat.MaidCombatObservation
 import com.oyxdsg.smartmaid.entity.ai.combat.MaidTargetFilter
 import com.oyxdsg.smartmaid.entity.ai.maidtask.MaidTaskManager
 import com.oyxdsg.smartmaid.entity.ai.perception.PerceptionModule
@@ -176,6 +179,9 @@ open class SmartMaidEntity(type: EntityType<out TamableAnimal>, level: Level) :
 
     /** 是否处于战斗状态（战斗优先于 AI 任务；寻路降级据此禁用） */
     fun isCombatActive(): Boolean = this.combatGoal != null && this.combatGoal!!.isEngaged()
+
+    /** 只读战斗观测（测试用）；无战斗 Goal 时返回 null。 */
+    fun combatObservation(): MaidCombatObservation? = combatGoal?.observe()
 
     /** 最近攻击者（感知/遥测事件用）。缓存新鲜度 100 tick（5s）。 */
     val recentAttacker: Entity?
@@ -632,7 +638,13 @@ open class SmartMaidEntity(type: EntityType<out TamableAnimal>, level: Level) :
                 this.actionExecutor.tick()
             }
             // AI 任务调度器：驱动当前 AI 任务（攻击/挖矿/耕作/建造/制作）
-            this.maidTaskManager.tick()
+            try {
+                this.maidTaskManager.tick()
+            } catch (cause: Throwable) {
+                if (cause is VirtualMachineError || cause is ThreadDeath) throw cause
+                SmartMaid.LOGGER.error("女仆任务管理器 tick 异常", cause)
+                this.maidTaskManager.cancel()
+            }
             // 感知模块：采样"玩家视角"快照 + 事件队列
             this.perceptionModule.tick()
             // 遥测下行（M5-a）：把女仆事件按窗口写入 deskpet/maid/，供桌面宠物读取
@@ -872,12 +884,15 @@ open class SmartMaidEntity(type: EntityType<out TamableAnimal>, level: Level) :
         return super.mobInteract(player, hand)
     }
 
-    override fun remove(reason: RemovalReason) {
-        // 世界卸载/退出时也保存一次（含任务队列），保证 Q8 持久化不丢最后操作
-        if (!this.level().isClientSide && reason != RemovalReason.KILLED) {
+    // An inserted but uncommitted summon has no right to write the UUID snapshot on rollback.
+    internal var suppressSummonRemovalSave = false
+
+    override fun onRemoval(reason: RemovalReason) {
+        // 区块卸载直接调用 setRemoved，必须在 onRemoval 保存；死亡已在掉落后保存。
+        if (!this.level().isClientSide && reason != RemovalReason.KILLED && !suppressSummonRemovalSave) {
             MaidDataManager.save(this)
         }
-        super.remove(reason)
+        super.onRemoval(reason)
     }
 
     override fun getBreedOffspring(level: ServerLevel, parent: AgeableMob): AgeableMob? {

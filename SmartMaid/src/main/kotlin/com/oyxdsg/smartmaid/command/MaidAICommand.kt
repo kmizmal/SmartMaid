@@ -27,8 +27,8 @@ object MaidAICommand {
             for (entity: Entity in level.allEntities) {
                 if (entity is SmartMaidEntity && entity.isOwnedBy(player)) {
                     val result = MaidAIBridge.execute(entity, json)
-                    MaidDebug.log("maidai 指令: $json")
-                    MaidDebug.log("maidai 回执: ${result.toJson()}")
+                    // Do not echo the raw command (it may contain a token/credential or long text).
+                    MaidDebug.log("maidai 指令: ${result.state}/${result.step} ok=${result.ok}")
                     source.sendSuccess({ Component.literal(result.toJson()) }, false)
                     return 1
                 }

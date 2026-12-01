@@ -1,0 +1,100 @@
+name: SmartMaid build
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and test Minecraft ${{ matrix.mc_series }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        mc_series: ['26.2', '26.3']
+    defaults:
+      run:
+        shell: bash
+        working-directory: SmartMaid
+    env:
+      MC_SERIES: ${{ matrix.mc_series }}
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Clean build, test, and report selected Loader
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          EXPECTED_CHECKOUT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/smartmaid-$MC_SERIES"
+          mkdir -p "$evidence"
+          {
+            actual_sha=$(git rev-parse HEAD) || exit 1
+            printf 'event=%s\npr_head=%s\npr_base=%s\ncheckout=%s\n' \
+              "$GITHUB_EVENT_NAME" "$PR_HEAD_SHA" "$PR_BASE_SHA" "$actual_sha"
+            if [[ "$actual_sha" != "$EXPECTED_CHECKOUT_SHA" ]]; then
+              echo 'GitHub event SHA differs from actual checkout.' >&2
+              exit 1
+            fi
+            java -version || exit 1
+            gradle=(bash ./gradlew --no-daemon --console=plain)
+            "${gradle[@]}" --version || exit 1
+            overrides=()
+            if [[ "$MC_SERIES" == 26.3 ]]; then
+              overrides=(-Pmc_series=26.3 -Pminecraft_version=26.3 -Ploader_version=0.19.5
+                         -Ploom_version=1.18.4 -Pfabric_api_version=0.161.0+26.3)
+            fi
+            "${gradle[@]}" clean build dependencyInsight --configuration runtimeClasspath \
+              --dependency net.fabricmc:fabric-loader "${overrides[@]}"
+          } 2>&1 | tee "$evidence/gradle.log"
+          if ! grep -Fxq 'net.fabricmc:fabric-loader:0.19.5' "$evidence/gradle.log"; then
+            echo 'Could not confirm selected Fabric Loader 0.19.5; see gradle.log.' >&2
+            exit 1
+          fi
+
+      - name: Collect available JARs and JUnit XML
+        if: ${{ always() }}
+        run: |
+          evidence="$RUNNER_TEMP/smartmaid-$MC_SERIES"
+          shopt -s nullglob
+          jars=(build/libs/*.jar)
+          reports=(build/test-results/test/TEST-*.xml)
+          if ((${#jars[@]})); then
+            mkdir -p "$evidence/libs"
+            cp -- "${jars[@]}" "$evidence/libs/"
+            (cd "$evidence" && sha256sum libs/*.jar > SHA256SUMS)
+          fi
+          if ((${#reports[@]})); then
+            mkdir -p "$evidence/test-results/test"
+            cp -- "${reports[@]}" "$evidence/test-results/test/"
+          fi
+
+      - name: Verify JAR metadata and JUnit results
+        run: |
+          set -o pipefail
+          evidence="$RUNNER_TEMP/smartmaid-$MC_SERIES"
+          python3 -B tools/verify_build_artifacts.py "$MC_SERIES" --build-dir "$evidence" \
+            2>&1 | tee "$evidence/verification.log"
+
+      - name: Upload verification evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: smartmaid-${{ matrix.mc_series }}
+          path: ${{ runner.temp }}/smartmaid-${{ matrix.mc_series }}/
+          if-no-files-found: warn

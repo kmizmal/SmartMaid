@@ -14,7 +14,7 @@
   },
   "depends": {
     "fabric-language-kotlin": "${fabric_kotlin_range}",
-    "fabricloader": ">=0.18.4",
+    "fabricloader": "${fabric_loader_range}",
     "minecraft": "${minecraft_range}",
     "java": ">=25",
     "fabric-api": "${fabric_api_range}",

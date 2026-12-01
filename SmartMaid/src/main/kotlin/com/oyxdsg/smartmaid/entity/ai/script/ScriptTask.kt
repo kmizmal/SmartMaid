@@ -7,6 +7,7 @@ import com.google.gson.JsonPrimitive
 import com.oyxdsg.smartmaid.entity.SmartMaidEntity
 import com.oyxdsg.smartmaid.entity.ai.MaidDebug
 import com.oyxdsg.smartmaid.entity.ai.bridge.MaidAIBridge
+import com.oyxdsg.smartmaid.entity.ai.bridge.MaidBridgeInput
 import com.oyxdsg.smartmaid.entity.ai.maidtask.MaidAITask
 import com.oyxdsg.smartmaid.entity.ai.structure.HarvestTask
 import com.oyxdsg.smartmaid.entity.ai.structure.OreStructure
@@ -15,12 +16,12 @@ import com.oyxdsg.smartmaid.entity.ai.structure.StructureRegistry
 import com.oyxdsg.smartmaid.entity.ai.structure.StructureScan
 import com.oyxdsg.smartmaid.entity.ai.structure.StructureType
 import net.minecraft.core.BlockPos
+import java.math.BigDecimal
 import java.util.ArrayDeque
 import java.util.ArrayList
 import java.util.Collections
 import java.util.Deque
 import java.util.function.Predicate
-import kotlin.math.max
 
 /**
  * 脚本任务（Atomic Command Protocol §3）：AI 一次性规划的指令流执行器。
@@ -47,6 +48,7 @@ open class ScriptTask(script: JsonObject) : MaidAITask("script") {
 
     private val stack: Deque<Frame> = ArrayDeque()
     private var current: MaidAITask? = null
+
     // 非 null：current != null 时必已在 runStep 赋值为具体 cmd（字符串拼接语义不受影响）
     private var currentCmd: String = ""
     private var currentAs: String? = null
@@ -58,11 +60,7 @@ open class ScriptTask(script: JsonObject) : MaidAITask("script") {
     private var stepStartTick = 0
 
     init {
-        this.maxSteps = if (script.has("max_steps")) {
-            max(1, script.get("max_steps").asInt)
-        } else {
-            64
-        }
+        this.maxSteps = boundedInt(script, "max_steps", 64, MAX_STEPS_LIMIT)
         this.reportEach = script.has("report_each") && script.get("report_each").asBoolean
         this.ctx.scriptName = if (script.has("name")) script.get("name").asString else "script"
         if (script.has("vars") && script.get("vars").isJsonObject) {
@@ -140,7 +138,9 @@ open class ScriptTask(script: JsonObject) : MaidAITask("script") {
 
     /** 从执行栈取下一步并推进（含控制原语就地处理 / 子任务构造） */
     private fun advance(maid: SmartMaidEntity) {
-        while (!this.done && !this.cancelled) {
+        // Include loop/frame bookkeeping as well as synchronous queries in the tick budget.
+        var workLeft = MAX_WORK_PER_TICK
+        while (workLeft-- > 0 && !this.done && !this.cancelled) {
             if (this.ctx.terminated) {
                 this.done = true
                 return
@@ -216,13 +216,14 @@ open class ScriptTask(script: JsonObject) : MaidAITask("script") {
             } else {
                 JsonArray()
             }
-            val maxIter = if (l.has("max_iter")) Math.max(1, l.get("max_iter").asInt) else 20
+            val maxIter = boundedInt(l, "max_iter", 20, MAX_ITER_LIMIT)
             val whileCond: JsonObject? = if (l.has("while") && l.get("while").isJsonObject) {
                 l.getAsJsonObject("while")
             } else {
                 null
             }
-            this.stack.push(Frame(whileCond, jsonArrayToList(body), maxIter))
+            val loopSteps = jsonArrayToList(body)
+            if (loopSteps.isNotEmpty()) this.stack.push(Frame(whileCond, loopSteps, maxIter))
             this.ctx.logStep("loop", true, null)
             return true
         }
@@ -249,7 +250,7 @@ open class ScriptTask(script: JsonObject) : MaidAITask("script") {
         if (task == null) {
             MaidDebug.log(
                 "Script 步失败: $cmd（${this.lastSubError}） fail=" +
-                    (if (this.failPolicy == FAIL_ABORT) "abort" else "continue")
+                        (if (this.failPolicy == FAIL_ABORT) "abort" else "continue")
             )
             val rec = JsonObject()
             rec.addProperty("cmd", cmd)
@@ -306,16 +307,12 @@ open class ScriptTask(script: JsonObject) : MaidAITask("script") {
             val produce = if (params.has("produce")) params.get("produce").asString else null
             val matcher: Predicate<net.minecraft.world.level.block.state.BlockState>? =
                 ProduceFilter.compile(produce).matcher
-            var count = 0
-            if (params.has("count")) {
-                val ce: JsonElement = params.get("count")
-                if (ce.isJsonPrimitive && ce.asJsonPrimitive.isNumber) {
-                    count = ce.asInt
-                } else {
+            val count = if (params.has("count")) {
+                MaidAIBridge.numericParam(params, "count") ?: run {
                     this.lastSubError = "harvest 的 count 参数不是数字"
                     return null
                 }
-            }
+            } else 0 // 缺省保留 HarvestTask 自身的结构规模上限。
             // 结构类型：显式 structure 参数 > 从 produce 推断（矿石 tag → ore）> 缺省 tree
             val structId = if (params.has("structure")) params.get("structure").asString else null
             val st: StructureType? = if (structId != null) {
@@ -333,6 +330,10 @@ open class ScriptTask(script: JsonObject) : MaidAITask("script") {
         }
         if (cmd == "script") {
             this.lastSubError = "脚本不允许嵌套 script"
+            return null
+        }
+        validateResolvedParams(cmd, params)?.let {
+            this.lastSubError = it
             return null
         }
         val err = StringBuilder()
@@ -363,12 +364,20 @@ open class ScriptTask(script: JsonObject) : MaidAITask("script") {
         this.ctx.terminateResult = result
         MaidDebug.log(
             "Script 终止: " + this.ctx.scriptName + " → " + reason +
-                "（已执行 " + this.ctx.stepLog.size + " 步）"
+                    "（已执行 " + this.ctx.stepLog.size + " 步）"
         )
     }
 
     /** 持续型：不因 MaidTaskManager 的 60s 上限被截断，总时长由脚本内部护栏控制。 */
     override fun isContinuous(): Boolean = true
+
+    override fun onSuspend() {
+        this.current?.onSuspend()
+    }
+
+    override fun onSuspend(maid: SmartMaidEntity?) {
+        this.current?.onSuspend(maid)
+    }
 
     override fun isDone(): Boolean = this.done || this.cancelled
 
@@ -459,18 +468,109 @@ open class ScriptTask(script: JsonObject) : MaidAITask("script") {
     }
 
     companion object {
+        private const val MAX_SCRIPT_STEPS = 512
+        private const val MAX_STEPS_LIMIT = 512
+        private const val MAX_ITER_LIMIT = 256
+        private const val MAX_DEPTH = 64
+        private const val MAX_WORK_PER_TICK = 8
+        private val CHILD_STEP_KEYS = listOf("steps", "then", "else")
+
+        internal fun validateResolvedParams(cmd: String, params: JsonObject): String? =
+            MaidBridgeInput.validateCommandParameters(cmd, params)
+
+        @JvmStatic
+        fun validate(script: JsonObject): String? {
+            val steps = script.get("steps")?.takeIf { it.isJsonArray }?.asJsonArray
+                ?: return "script 缺少 steps 数组"
+            if (steps.size() !in 1..MAX_SCRIPT_STEPS) return "script steps 数量必须在 1..$MAX_SCRIPT_STEPS"
+            validateLimit(script, "max_steps", MAX_STEPS_LIMIT)?.let { return it }
+            if (!strings(script, "name", "fail")) return "script 的 name/fail 必须是字符串"
+            if (!objectField(script, "vars")) return "script 的 vars 必须是对象"
+            val report = script.get("report_each")
+            if (report != null && (!report.isJsonPrimitive || !report.asJsonPrimitive.isBoolean)) {
+                return "script 的 report_each 必须是布尔值"
+            }
+            return StepValidation().validateSteps(steps, 0)
+        }
+
+        private fun strings(obj: JsonObject, vararg keys: String): Boolean = keys.all { key ->
+            obj.get(key)?.let { it.isJsonPrimitive && it.asJsonPrimitive.isString } ?: true
+        }
+
+        private fun objectField(obj: JsonObject, key: String): Boolean = obj.get(key)?.isJsonObject ?: true
+
+        private fun validCondition(obj: JsonObject, key: String): Boolean = obj.get(key)?.let {
+            it.isJsonObject && strings(it.asJsonObject, "var", "op")
+        } ?: true
+
+        private class StepValidation {
+            private var remaining = MAX_SCRIPT_STEPS
+
+            fun validateSteps(steps: JsonArray, depth: Int): String? {
+                if (depth > MAX_DEPTH) return "脚本嵌套过深（上限 $MAX_DEPTH 层）"
+                if (steps.size() > remaining) return "脚本总步骤数量超过上限 $MAX_SCRIPT_STEPS"
+                remaining -= steps.size()
+                for (element in steps) {
+                    if (!element.isJsonObject) return "script 的 step 必须是对象"
+                    val step = element.asJsonObject
+                    if (!strings(step, "cmd", "as", "assign", "expr")) return "script 的 cmd/as/assign/expr 必须是字符串"
+                    if (!objectField(step, "params")) return "script 的 params 必须是对象"
+                    if (step.get("cmd")?.asString == "script") return "脚本不允许嵌套 script"
+                    if (!validCondition(step, "if")) return "script 的 if 条件格式无效"
+                    step.get("terminate")?.let { raw ->
+                        if (!raw.isJsonObject || !strings(raw.asJsonObject, "reason") || !objectField(raw.asJsonObject, "result")) {
+                            return "script 的 terminate 格式无效"
+                        }
+                    }
+                    step.get("loop")?.let { raw ->
+                        if (!raw.isJsonObject) return "loop 必须是对象"
+                        val loop = raw.asJsonObject
+                        if (!validCondition(loop, "while")) return "script 的 loop.while 条件格式无效"
+                        validateLimit(loop, "max_iter", MAX_ITER_LIMIT, "loop.max_iter")?.let { return it }
+                        validateChildSteps(loop.get("body"), "loop.body", depth)?.let { return it }
+                    }
+                    for (key in CHILD_STEP_KEYS) {
+                        validateChildSteps(step.get(key), key, depth)?.let { return it }
+                    }
+                }
+                return null
+            }
+
+            private fun validateChildSteps(raw: JsonElement?, key: String, depth: Int): String? {
+                if (raw == null) return null
+                if (!raw.isJsonArray) return "$key 必须是数组"
+                val steps = raw.asJsonArray
+                if (steps.size() > MAX_SCRIPT_STEPS) return "$key 数量超过上限 $MAX_SCRIPT_STEPS"
+                return validateSteps(steps, depth + 1)
+            }
+        }
+
+        private fun validateLimit(obj: JsonObject, key: String, max: Int, label: String = key): String? {
+            if (!obj.has(key)) return null
+            val value = MaidAIBridge.decimalParam(obj.get(key)) ?: return "$label 必须是整数"
+            if (value < BigDecimal.ONE || value > BigDecimal.valueOf(max.toLong())) return "$label 必须在 1..$max"
+            if (value.stripTrailingZeros().scale() > 0) return "$label 必须是整数"
+            return null
+        }
+
+        private fun boundedInt(obj: JsonObject, key: String, default: Int, max: Int): Int =
+            MaidAIBridge.decimalParam(obj.get(key))?.coerceIn(BigDecimal.ONE, BigDecimal.valueOf(max.toLong()))?.toInt()
+                ?: default
+
         private const val FAIL_ABORT = 0
         private const val FAIL_CONTINUE = 1
 
         /** 整个脚本最大运行 tick（10 分钟，含移动/收割等耗时段）。 */
         private const val MAX_SCRIPT_TICKS = 20 * 60 * 10
+
         /** 单个子任务（一步）最大运行 tick（60 秒，防止 move/attack 等卡死）。 */
         private const val MAX_STEP_TICKS = 20 * 60
 
         private fun jsonArrayToList(arr: JsonArray?): List<JsonObject> {
             val out: MutableList<JsonObject> = ArrayList()
             if (arr == null) return out
-            for (e in arr) {
+            for (index in 0 until minOf(arr.size(), MAX_SCRIPT_STEPS)) {
+                val e = arr[index]
                 if (e.isJsonObject) {
                     out.add(e.asJsonObject)
                 }

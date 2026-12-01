@@ -7,20 +7,17 @@ import com.google.gson.JsonParser
 import com.oyxdsg.smartmaid.SmartMaid
 import com.oyxdsg.smartmaid.entity.SmartMaidEntity
 import com.oyxdsg.smartmaid.entity.ai.MaidDebug
-import com.oyxdsg.smartmaid.entity.ai.bridge.MaidWsClient.OUTBOX
 import com.oyxdsg.smartmaid.entity.ai.perception.MaidPerception
 import com.oyxdsg.smartmaid.entity.ai.perception.PerceptionDiff
 import net.minecraft.network.chat.Component
 import net.minecraft.server.MinecraftServer
 import net.minecraft.server.level.ServerPlayer
-import net.minecraft.world.entity.Entity
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.WebSocket
 import java.time.Duration
 import java.util.*
 import java.util.concurrent.CompletionStage
-import java.util.concurrent.ConcurrentLinkedQueue
 import kotlin.math.max
 import kotlin.math.min
 
@@ -69,11 +66,14 @@ object MaidWsClient {
     /** 单次 tick 最多发送的消息数，避免异常情况下刷屏 */
     private const val MAX_SEND_PER_TICK = 64
 
-    private val LOCK = Any()
+    private const val HANDSHAKE_TIMEOUT_MS = 10_000L
     private val HTTP: HttpClient = HttpClient.newBuilder()
         .connectTimeout(Duration.ofSeconds(3))
         .build()
-    private val OUTBOX: Queue<String> = ConcurrentLinkedQueue()
+    private val SESSION = MaidWsSession<SmartMaidEntity>({ it.uuid }) { maid ->
+        val srv = server
+        srv != null && maid.level().server === srv && maid.isAlive && !maid.isRemoved
+    }
 
     /** 每女仆的通道状态（增量 diff 基线 + 上报节流） */
     private val CHANNELS: MutableMap<SmartMaidEntity, Channel> = WeakHashMap()
@@ -81,12 +81,14 @@ object MaidWsClient {
     @Volatile
     private var socket: WebSocket? = null
 
-    @Volatile
-    private var open = false
-
-    @Volatile
-    private var handshaken = false
-    private var connecting = false
+    private val open: Boolean get() = SESSION.open
+    private val handshaken: Boolean get() = SESSION.handshaken
+    // Connection attempts and world access are confined to the owning server thread.
+    private var pending: Listener? = null
+    private var wsConfig = BridgeConfig.WsConfig()
+    private var nextConfigPoll = 0L
+    private var handshakeDeadline = 0L
+    private var sending: CompletionStage<*>? = null
     private var nextAttemptAt = 0L
     private var backoffMs = INITIAL_BACKOFF_MS
     private var lastPingAt = 0L
@@ -110,32 +112,21 @@ object MaidWsClient {
             return
         }
         server = srv
-        synchronized(LOCK) {
-            nextAttemptAt = 0
-            backoffMs = INITIAL_BACKOFF_MS
-            connecting = false
-        }
-        if (BridgeConfig.wsEnabled()) {
-            SmartMaid.LOGGER.info("女仆 WebSocket 已启用: {}", BridgeConfig.wsUrl())
-        }
+        nextAttemptAt = 0
+        backoffMs = INITIAL_BACKOFF_MS
+        BridgeConfig.load()
+        nextConfigPoll = 0
+        refreshConfig()
     }
 
     @JvmStatic
     fun onServerStopping(srv: MinecraftServer) {
-        val ws = socket
-        socket = null
-        open = false
-        handshaken = false
+        if (server !== srv) return
+        handleDisconnect("server stopping")
         server = null
-        OUTBOX.clear()
+        wsConfig = BridgeConfig.WsConfig()
         CHANNELS.clear()
-        if (ws != null) {
-            try {
-                ws.sendClose(WebSocket.NORMAL_CLOSURE, "server stopping")
-            } catch (ignored: Exception) {
-                // 连接可能已断开，忽略
-            }
-        }
+        SESSION.endWorld()
         SmartMaid.LOGGER.info("女仆 WebSocket 已停止")
     }
 
@@ -143,16 +134,19 @@ object MaidWsClient {
 
     @JvmStatic
     fun onServerTick(srv: MinecraftServer) {
-        if (!BridgeConfig.wsEnabled()) {
-            return
-        }
+        if (server !== srv) return
+        if (!refreshConfig()) return
         val now = System.currentTimeMillis()
         if (!open) {
-            tryConnect(now)
+            tryConnect(srv, now)
+            return
+        }
+        if (!handshaken) {
+            if (now >= handshakeDeadline) handleDisconnect("hello_ack timeout")
             return
         }
         // 心跳
-        if (now - lastPingAt >= BridgeConfig.heartbeatSec() * 1000L) {
+        if (now - lastPingAt >= wsConfig.heartbeatSec * 1000L) {
             lastPingAt = now
             val ping = JsonObject()
             ping.addProperty("type", "ping")
@@ -173,9 +167,10 @@ object MaidWsClient {
     /** 女仆侧注册（由 [SmartMaidEntity.aiStep] 调用），并把事件订阅挂到感知模块 */
     @JvmStatic
     fun onMaidTick(maid: SmartMaidEntity) {
-        if (maid.level().isClientSide || !BridgeConfig.wsEnabled()) {
-            return
-        }
+        val srv = server ?: return
+        if (maid.level().isClientSide || maid.level().server !== srv || !maid.isAlive || maid.isRemoved) return
+        SESSION.observe(maid)
+        if (!handshaken) return
         val first = !CHANNELS.containsKey(maid)
         var channel = CHANNELS[maid]
         if (channel == null) {
@@ -210,16 +205,15 @@ object MaidWsClient {
 
     /** 玩家在聊天栏对女仆说的话 → 上行给桌宠 AI（服务端线程调用）。 */
     @JvmStatic
-    fun sendChat(maid: SmartMaidEntity?, text: String?) {
-        if (maid == null || text == null || text.isBlank()) {
-            return
+    fun sendChat(maid: SmartMaidEntity?, text: String?): Boolean {
+        if (maid == null || text.isNullOrBlank()) return false
+        return SESSION.queueChat(::refreshConfig, { socket != null }) {
+            val out = JsonObject()
+            out.addProperty("type", "chat")
+            out.addProperty("maid", maid.getUUID().toString())
+            out.addProperty("text", text)
+            GSON.toJson(out)
         }
-        val out = JsonObject()
-        out.addProperty("type", "chat")
-        out.addProperty("maid", maid.getUUID().toString())
-        out.addProperty("text", text)
-        enqueue(out)
-        MaidDebug.log("已上行玩家对话: " + text)
     }
 
     /**
@@ -227,6 +221,14 @@ object MaidWsClient {
      */
     @JvmStatic
     fun notifyPresence(maid: SmartMaidEntity?, online: Boolean) {
+        val srv = server ?: return
+        if (maid != null) {
+            if (maid.level().server !== srv) return
+            if (online) SESSION.observe(maid) else SESSION.forget(maid)
+        }
+        // The hello roster covers the period before the socket opens. Preserve transitions
+        // after hello, but do not send them until the peer acknowledges the handshake.
+        if (!open) return
         val out = JsonObject()
         out.addProperty("type", "maid_presence")
         if (maid != null) {
@@ -242,7 +244,7 @@ object MaidWsClient {
     // ---------- 上行 ----------
 
     private fun onMaidEvent(maid: SmartMaidEntity, ev: JsonObject) {
-        if (!open) {
+        if (!handshaken) {
             return
         }
         val out = JsonObject()
@@ -253,7 +255,7 @@ object MaidWsClient {
     }
 
     private fun sendPerception(maid: SmartMaidEntity, channel: Channel, now: Long) {
-        val interval = BridgeConfig.perceptionIntervalMs()
+        val interval = wsConfig.perceptionIntervalMs
         if (now - channel.lastPerceptionAt < interval) {
             return
         }
@@ -272,95 +274,101 @@ object MaidWsClient {
         // 增量 diff 的字段（seq/tick/full/snapshot 或 changed/removed）平铺到信封上
         channel.diff.next(perception).entrySet()
             .forEach { e -> message.add(e.key, e.value) }
-        enqueue(message)
+        if (!enqueue(message)) {
+            channel.diff.reset()
+            return
+        }
         if (channel.diff.seq() == 1L) {
             // 只打一次：证明感知上报链路真的跑起来了（后续每 750ms 一条，不宜逐条打日志）
             MaidDebug.log("开始上报感知: " + maid.baseName() +
-                "（间隔 " + BridgeConfig.perceptionIntervalMs() + "ms，首帧全量）")
+                "（间隔 " + wsConfig.perceptionIntervalMs + "ms，首帧全量）")
         }
     }
 
-    private fun enqueue(message: JsonObject) {
-        if (OUTBOX.size < 512) {
-            OUTBOX.add(GSON.toJson(message))
-        }
-    }
+    private fun enqueue(message: JsonObject): Boolean =
+        SESSION.enqueue(GSON.toJson(message))
 
     private fun drainOutbox() {
-        val ws = socket
-        if (ws == null || !open) {
-            return
+        val ws = socket ?: return
+        val srv = server ?: return
+        repeat(MAX_SEND_PER_TICK) {
+            if (sending?.toCompletableFuture()?.isDone == false) return
+            val text = SESSION.pollOutgoing() ?: return
+            if (!send(srv, ws, text)) return
         }
-        var sent = 0
-        while (sent < MAX_SEND_PER_TICK) {
-            val text = OUTBOX.poll() ?: break
-            try {
-                ws.sendText(text, true).exceptionally { err ->
-                    handleDisconnect("发送失败 " + err)
-                    null
+    }
+
+    private fun send(srv: MinecraftServer, ws: WebSocket, text: String): Boolean {
+        return try {
+            sending = ws.sendText(text, true).whenComplete { _, error ->
+                if (error != null) srv.execute {
+                    if (server === srv && socket === ws) handleDisconnect("send failed")
                 }
-                sent++
-            } catch (e: Exception) {
-                // 连接已失效：把消息放回队首，等重连后重发
-                OUTBOX.add(text)
-                handleDisconnect("发送异常 " + e)
-                return
             }
+            true
+        } catch (_: Exception) {
+            if (socket === ws) handleDisconnect("send failed")
+            false
         }
     }
 
     // ---------- 连接管理 ----------
 
-    private fun tryConnect(now: Long) {
-        synchronized(LOCK) {
-            if (connecting || now < nextAttemptAt) {
-                return
-            }
-            connecting = true
-        }
-        val uri: URI
-        try {
-            uri = URI.create(BridgeConfig.wsUrl())
-        } catch (e: IllegalArgumentException) {
-            synchronized(LOCK) {
-                connecting = false
-                nextAttemptAt = now + MAX_BACKOFF_MS
-            }
-            SmartMaid.LOGGER.warn("ws.url 非法，跳过本次连接: {}", BridgeConfig.wsUrl())
-            return
-        }
-        HTTP.newWebSocketBuilder()
-            .connectTimeout(Duration.ofSeconds(3))
-            .buildAsync(uri, Listener())
-            .whenComplete { _, err ->
-                if (err != null) {
-                    synchronized(LOCK) {
-                        connecting = false
-                        nextAttemptAt = System.currentTimeMillis() + backoffMs
-                        backoffMs = Math.min(backoffMs * 2, MAX_BACKOFF_MS)
-                    }
-                    // 连接失败在单机下很常见（没开桌宠），只在 debug 级提示
-                    MaidDebug.log("桌宠 WebSocket 连接失败: " + err)
+    private fun refreshConfig(): Boolean {
+        val now = System.nanoTime()
+        if (nextConfigPoll == 0L || now - nextConfigPoll >= 0) {
+            nextConfigPoll = now + 1_000_000_000L
+            val updated = BridgeConfig.readWsConfig()
+            if (updated.transport != wsConfig.transport) {
+                if (open || pending != null) handleDisconnect("configuration changed")
+                nextAttemptAt = 0
+                backoffMs = INITIAL_BACKOFF_MS
+                if (updated.transport.enabled) {
+                    val error = updated.transport.rejection()
+                    if (error == null) SmartMaid.LOGGER.info("女仆 WebSocket 已启用")
+                    else SmartMaid.LOGGER.error("桌宠 WebSocket 配置被拒绝: {}", error)
                 }
             }
+            wsConfig = updated
+        }
+        return wsConfig.transport.enabled && wsConfig.transport.rejection() == null
     }
 
-    private fun onOpen(ws: WebSocket) {
-        synchronized(LOCK) {
-            socket = ws
-            open = true
-            handshaken = false
-            connecting = false
-            backoffMs = INITIAL_BACKOFF_MS
-            lastPingAt = 0
-            pongLogged = false
+    private fun tryConnect(srv: MinecraftServer, now: Long) {
+        if (pending != null || now < nextAttemptAt) return
+        val listener = Listener(srv, wsConfig.transport)
+        pending = listener
+        try {
+            listener.connection = HTTP.newWebSocketBuilder()
+                .connectTimeout(Duration.ofSeconds(3))
+                .buildAsync(URI.create(listener.transport.url), listener)
+                .whenComplete { _, error ->
+                    if (error != null) srv.execute {
+                        if (server === srv && pending === listener) handleDisconnect("connection failed")
+                    }
+                }
+        } catch (_: Exception) {
+            handleDisconnect("connection failed")
         }
-        MaidDebug.log("桌宠 WebSocket 已连接: " + BridgeConfig.wsUrl())
-        OUTBOX.clear()
+    }
+
+    private fun onOpen(srv: MinecraftServer, listener: Listener, ws: WebSocket) {
+        if (server !== srv || pending !== listener || !refreshConfig() || pending !== listener) {
+            ws.abort()
+            if (server === srv && pending === listener) handleDisconnect("config disabled or rejected")
+            return
+        }
+        pending = null
+        socket = ws
+        SESSION.markOpened()
+        handshakeDeadline = System.currentTimeMillis() + HANDSHAKE_TIMEOUT_MS
+        lastPingAt = 0
+        pongLogged = false
+        seedRoster(srv)
         val hello = JsonObject()
         hello.addProperty("type", "hello")
         hello.addProperty("mod", SmartMaid.MOD_ID)
-        hello.addProperty("token", BridgeConfig.wsToken())
+        hello.addProperty("token", listener.transport.token)
         val maids = JsonArray()
         for (maid in aliveMaids()) {
             val m = JsonObject()
@@ -370,42 +378,57 @@ object MaidWsClient {
             maids.add(m)
         }
         hello.add("maids", maids)
-        enqueue(hello)
+        if (send(srv, ws, GSON.toJson(hello))) ws.request(1)
     }
 
     private fun handleDisconnect(reason: String) {
-        val wasOpen: Boolean
-        synchronized(LOCK) {
-            wasOpen = open
-            open = false
-            handshaken = false
-            socket = null
-            connecting = false
-            nextAttemptAt = System.currentTimeMillis() + backoffMs
-            backoffMs = min(backoffMs * 2, MAX_BACKOFF_MS)
+        val ws = socket
+        socket = null
+        SESSION.disconnect()
+        sending = null
+        val attempt = pending
+        pending = null
+        attempt?.cancel()
+        nextAttemptAt = System.currentTimeMillis() + backoffMs
+        backoffMs = min(backoffMs * 2, MAX_BACKOFF_MS)
+        CHANNELS.values.forEach { it.diff.reset(); it.lastPerceptionAt = 0 }
+        if (ws != null) {
+            MaidDebug.log("桌宠 WebSocket 断开（$reason），稍后重连")
+            try {
+                ws.sendClose(WebSocket.NORMAL_CLOSURE, reason).whenComplete { _, _ -> ws.abort() }
+            } catch (_: Exception) {
+                ws.abort()
+            }
         }
-        if (wasOpen) {
-            MaidDebug.log("桌宠 WebSocket 断开（" + reason + "），稍后重连")
-        }
-        // 重连后接收方状态已丢失：下次感知必须发全量
-        val srv = server
-        srv?.execute { CHANNELS.values.forEach { c -> c.diff.reset() } }
     }
 
     // ---------- 下行分发（服务端线程） ----------
 
-    private fun dispatch(text: String) {
-        val msg: JsonObject
+    private fun dispatch(srv: MinecraftServer, ws: WebSocket, text: String) {
+        if (server !== srv || socket !== ws || !open) return
+        if (!refreshConfig() || socket !== ws) return
+        val msg = MaidBridgeInput.parseObject(text) ?: return
+        val type = MaidBridgeInput.string(msg.get("type")) ?: return
+        if (!handshaken && !MaidWsPolicy.allowsBeforeHandshake(type)) return
         try {
-            msg = JsonParser.parseString(text).asJsonObject
+            dispatchMessage(type, msg)
         } catch (e: Exception) {
-            MaidDebug.log("桌宠下发了非法 JSON: " + e)
-            return
+            SmartMaid.LOGGER.warn("桌宠消息处理失败 ({})", e.javaClass.simpleName)
         }
-        when (val type = str(msg, "type", "")) {
+    }
+
+    private fun dispatchMessage(type: String, msg: JsonObject) {
+        when (type) {
             "hello_ack" -> {
-                handshaken = true
-                MaidDebug.log("握手成功" + if (ok(msg)) "" else "（对方标记 ok=false）")
+                if (!MaidWsPolicy.isHandshakeAccepted(msg)) {
+                    handleDisconnect("hello_ack rejected")
+                    return
+                }
+                if (!SESSION.acknowledge()) return
+                backoffMs = INITIAL_BACKOFF_MS
+                // No pre-auth snapshots are generated; preserve presence changes since hello.
+                CHANNELS.values.forEach { it.diff.reset(); it.lastPerceptionAt = 0 }
+                MaidDebug.log("握手成功")
                 // 物品索引（当前语言的物品名 → id）：桌宠侧据此做中文/拼音模糊匹配，
                 // 专用服务端拿不到语言资源时为 null，跳过即可。
                 val index = ItemIndexPayload.build()
@@ -434,20 +457,20 @@ object MaidWsClient {
             "speak" -> handleSpeak(msg)
             "chat_reply" -> handleChatReply(msg)
             "animation" -> handleAnimation(msg)
-            else -> MaidDebug.log("桌宠下发了未知消息类型: " + type)
+            else -> MaidDebug.log("桌宠下发了未知消息类型")
         }
     }
 
     private fun handleCommand(msg: JsonObject) {
-        val maid = resolveMaid(str(msg, "maid", ""))
-        if (maid == null) {
-            SmartMaid.LOGGER.warn("桌宠指令找不到目标女仆: {}", msg)
-            reply(null, MaidCommandResult.fail(str(msg, "id", "ws"), "未找到目标女仆"))
-            return
-        }
-        val result = MaidAIBridge.execute(maid, toCommandJson(msg))
-        MaidDebug.log("桌宠指令 → " + result.toJson())
-        reply(maid, result)
+        if (!handshaken) return
+        var selected: SmartMaidEntity? = null
+        val result = MaidBridgeInput.wsCommand(msg) { selector, request ->
+            val maid = resolveMaid(selector)
+            selected = maid
+            if (maid == null) MaidCommandResult.fail(request.get("id").asString, "未找到目标女仆")
+            else MaidAIBridge.executeValidated(maid, request)
+        } ?: return
+        reply(selected, result)
     }
 
     private fun reply(maid: SmartMaidEntity?, result: MaidCommandResult) {
@@ -461,83 +484,31 @@ object MaidWsClient {
     }
 
     /** 把桌宠消息转成 [MaidAIBridge] 认的标准指令 JSON（支持 json 字段直接透传） */
-    private fun toCommandJson(msg: JsonObject): String {
-        if (msg.has("json") && msg.get("json").isJsonPrimitive) {
-            return msg.get("json").asString
-        }
-        val req = JsonObject()
-        req.addProperty("id", str(msg, "id", "ws-" + System.currentTimeMillis()))
-        req.addProperty("cmd", str(msg, "cmd", ""))
-        req.add("params", if (msg.has("params") && msg.get("params").isJsonObject)
-            msg.getAsJsonObject("params") else JsonObject())
-        if (msg.has("cancel_previous") && msg.get("cancel_previous").isJsonPrimitive) {
-            req.addProperty("cancel_previous", msg.get("cancel_previous").asBoolean)
-        }
-        if (msg.has("persist") && msg.get("persist").isJsonPrimitive) {
-            req.addProperty("persist", msg.get("persist").asBoolean)
-        }
-        // N1/Q4/Q6：转发队列相关字段（桌宠语音线带 priority:"owner" → 主人 P2；展开多项带 group）
-        if (msg.has("queue") && msg.get("queue").isJsonPrimitive) {
-            req.addProperty("queue", msg.get("queue").asBoolean)
-        }
-        if (msg.has("priority") && msg.get("priority").isJsonPrimitive) {
-            req.addProperty("priority", msg.get("priority").asString)
-        }
-        if (msg.has("long_term") && msg.get("long_term").isJsonPrimitive) {
-            req.addProperty("long_term", msg.get("long_term").asBoolean)
-        }
-        if (msg.has("group") && !msg.get("group").isJsonNull) {
-            req.addProperty("group", msg.get("group").asString)
-        }
-        if (msg.has("group_label") && !msg.get("group_label").isJsonNull) {
-            req.addProperty("group_label", msg.get("group_label").asString)
-        }
-        return req.toString()
-    }
-
     private fun handleSpeak(msg: JsonObject) {
-        val maid = resolveMaid(str(msg, "maid", ""))
-        val text = str(msg, "text", "")
-        if (maid == null || text.isEmpty()) {
-            return
-        }
-        val ticks = if (msg.has("ticks") && msg.get("ticks").isJsonPrimitive)
-            msg.get("ticks").asInt else 80
+        val selector = MaidBridgeInput.maidSelector(msg) ?: return
+        val text = MaidBridgeInput.string(msg.get("text"))?.takeIf { it.isNotEmpty() } ?: return
+        val ticks = if (msg.has("ticks")) MaidBridgeInput.integer(msg.get("ticks")) ?: return else 80
+        val maid = resolveMaid(selector) ?: return
         maid.showBubble(Component.literal(text), ticks)
-        MaidDebug.log("桌宠气泡: " + text)
     }
 
     /** AI 对话回复：头顶气泡 + 主人聊天栏回显。 */
     private fun handleChatReply(msg: JsonObject) {
-        val maid = resolveMaid(str(msg, "maid", ""))
-        val text = str(msg, "text", "")
-        if (text.isEmpty()) {
-            return
-        }
-        if (maid != null) {
-            val ticks = max(60, min(200, text.length * 10))
-            maid.showBubble(Component.literal(text), ticks)
-            val owner = maid.owner
-            if (owner is ServerPlayer) {
-                owner.sendSystemMessage(Component.literal("女仆：" + text))
-            }
-        }
-        MaidDebug.log("AI 回复: " + text)
+        val selector = MaidBridgeInput.maidSelector(msg) ?: return
+        val text = MaidBridgeInput.string(msg.get("text"))?.takeIf { it.isNotEmpty() } ?: return
+        val maid = resolveMaid(selector) ?: return
+        val ticks = max(60, min(200, text.length * 10))
+        maid.showBubble(Component.literal(text), ticks)
+        val owner = maid.owner
+        if (owner is ServerPlayer) owner.sendSystemMessage(Component.literal("女仆：" + text))
     }
 
     private fun handleAnimation(msg: JsonObject) {
-        val maid = resolveMaid(str(msg, "maid", "")) ?: return
-        val id: Int
-        if (msg.has("id") && msg.get("id").isJsonPrimitive) {
-            id = msg.get("id").asInt
-        } else {
-            val resolved = animId(str(msg, "name", ""))
-            if (resolved == null) {
-                MaidDebug.log("桌宠动画名未知: " + str(msg, "name", ""))
-                return
-            }
-            id = resolved
-        }
+        val selector = MaidBridgeInput.maidSelector(msg) ?: return
+        val id = if (msg.has("id")) MaidBridgeInput.integer(msg.get("id"))
+            else MaidBridgeInput.string(msg.get("name"))?.let(::animId)
+        if (id == null) return
+        val maid = resolveMaid(selector) ?: return
         maid.setDebugAnim(id)
         MaidDebug.log("桌宠动画 → id " + id)
     }
@@ -550,17 +521,9 @@ object MaidWsClient {
         if (!uuidText.isBlank()) {
             try {
                 val uuid = UUID.fromString(uuidText)
-                val srv = server
-                if (srv != null) {
-                    for (level in srv.allLevels) {
-                        val entity: Entity? = level.getEntity(uuid)
-                        if (entity is SmartMaidEntity) {
-                            return entity
-                        }
-                    }
-                }
+                return alive.firstOrNull { it.uuid == uuid }
             } catch (e: IllegalArgumentException) {
-                MaidDebug.log("桌宠给的 maid id 不是合法 UUID: " + uuidText)
+                MaidDebug.log("桌宠给的 maid id 不是合法 UUID")
             }
             return null
         }
@@ -573,15 +536,12 @@ object MaidWsClient {
         return alive[0]
     }
 
-    private fun aliveMaids(): List<SmartMaidEntity> {
-        val list = ArrayList<SmartMaidEntity>()
-        for (maid in CHANNELS.keys) {
-            if (maid.isAlive && !maid.isRemoved) {
-                list.add(maid)
-            }
-        }
-        return list
+    private fun seedRoster(srv: MinecraftServer) {
+        SESSION.seed(srv.allLevels.asSequence().flatMap { it.allEntities.asSequence() }
+            .filterIsInstance<SmartMaidEntity>())
     }
+
+    private fun aliveMaids(): List<SmartMaidEntity> = SESSION.members()
 
     // ---------- 工具 ----------
 
@@ -611,13 +571,6 @@ object MaidWsClient {
         return animIds!![name.lowercase()]
     }
 
-    private fun str(o: JsonObject, key: String, def: String): String {
-        return if (o.has(key) && !o.get(key).isJsonNull) o.get(key).asString else def
-    }
-
-    private fun ok(o: JsonObject): Boolean {
-        return !o.has("ok") || o.get("ok").asBoolean
-    }
 
     /** 每女仆的通道状态 */
     private class Channel {
@@ -625,34 +578,52 @@ object MaidWsClient {
         var lastPerceptionAt = 0L
     }
 
-    /** WebSocket 监听：只做拼接与线程切换，不碰世界状态 */
-    private class Listener : WebSocket.Listener {
+    /** WebSocket 监听：只做拼接与线程切换，不碰世界状态。 */
+    private class Listener(private val srv: MinecraftServer, val transport: BridgeConfig.WsTransport) : WebSocket.Listener {
         private val buffer = StringBuilder()
+        var connection: java.util.concurrent.CompletableFuture<WebSocket>? = null
+        @Volatile private var cancelled = false
+        @Volatile private var opened: WebSocket? = null
+
+        fun cancel() {
+            cancelled = true
+            opened?.abort()
+            connection?.cancel(true)
+        }
 
         override fun onOpen(ws: WebSocket) {
-            MaidWsClient.onOpen(ws)
-            ws.request(1)
+            opened = ws
+            if (cancelled || server !== srv) {
+                ws.abort()
+                return
+            }
+            srv.execute { MaidWsClient.onOpen(srv, this, ws) }
         }
 
         override fun onText(ws: WebSocket, data: CharSequence, last: Boolean): CompletionStage<*>? {
-            this.buffer.append(data)
+            buffer.append(data)
             if (last) {
-                val text = this.buffer.toString()
-                this.buffer.setLength(0)
-                val srv = server
-                srv?.execute { dispatch(text) }
+                val text = buffer.toString()
+                buffer.setLength(0)
+                srv.execute { dispatch(srv, ws, text) }
             }
             ws.request(1)
             return null
         }
 
+        private fun disconnected(ws: WebSocket, reason: String) {
+            srv.execute {
+                if (server === srv && socket === ws) handleDisconnect(reason)
+            }
+        }
+
         override fun onClose(ws: WebSocket, statusCode: Int, reason: String): CompletionStage<*>? {
-            handleDisconnect("对方关闭 " + statusCode + " " + reason)
+            disconnected(ws, "peer closed ($statusCode)")
             return null
         }
 
         override fun onError(ws: WebSocket, error: Throwable) {
-            handleDisconnect("异常 " + error)
+            disconnected(ws, "socket error")
         }
     }
 }

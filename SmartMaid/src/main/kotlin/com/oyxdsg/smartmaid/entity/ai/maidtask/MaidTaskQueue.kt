@@ -11,7 +11,18 @@ class MaidTaskQueue {
     fun enqueue(task:QueuedTask)=enqueue(task,false)
     fun enqueue(task:QueuedTask,front:Boolean):Boolean { val q=list(task.queue);if(q.size>=capacity(task.queue))return false;task.state=State.QUEUED;task.pauseReason=null;if(front)q.add(0,task)else q.add(task);reindex(task.queue);return true }
     fun peekNext()=shortQueue.firstOrNull()?:longQueue.firstOrNull()
-    fun startNext(tick:Long):QueuedTask? { val n=peekNext()?:return null;list(n.queue).remove(n);reindex(n.queue);n.state=State.RUNNING;n.pauseReason=null;n.startedAtTick=tick;n.lastActiveTick=tick;currentTask=n;return n }
+    fun startNext(tick: Long): QueuedTask? = peekNext()?.takeIf { activate(it, tick) }
+
+    internal fun activate(entry: QueuedTask, tick: Long): Boolean {
+        if (currentTask != null || !list(entry.queue).remove(entry)) return false
+        reindex(entry.queue)
+        entry.state = State.RUNNING
+        entry.pauseReason = null
+        entry.startedAtTick = tick
+        entry.lastActiveTick = tick
+        currentTask = entry
+        return true
+    }
     fun finishCurrent(end:State,result:String?) { val c=currentTask?:return;c.state=end;c.result=result;currentTask=null;if(c.queue==QueueKind.LONG&&end==State.DONE){c.state=State.QUEUED;longQueue.add(0,c);reindex(QueueKind.LONG)} }
     fun cancelCurrent():Boolean { val c=currentTask?:return false;c.state=State.CANCELLED;currentTask=null;return true }
     fun pauseCurrent(reason:PauseReason,degrade:Boolean):Boolean { val c=currentTask?:return false;currentTask=null;c.state=State.PAUSED;c.pauseReason=reason;c.interruptCount++;val q=list(c.queue);q.add(if(degrade)minOf(1,q.size) else 0,c);reindex(c.queue);return true }

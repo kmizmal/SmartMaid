@@ -8,7 +8,7 @@
 
 **M5 双向链路与感知增量的历史验收（2026-09-10）**见 `HANDOVER.md`、`DEVELOPMENT_ISSUES.md`；当时的一键 E2E 入口已退役，当前使用 Loom 操作卡。
 
-当前设计导航见 [设计索引](DESIGN_INDEX.md)；当前代码/验证范围见 [迁移状态](KOTLIN_MIGRATION_STATUS.md)；后续任务见 [下一阶段开发计划](../docs/superpowers/plans/2026-11-24-next-stage-development.md)。双版本构建通过不代表 26.3 游戏输入已验证。
+当前设计导航见 [设计索引](DESIGN_INDEX.md)；当前代码/验证范围见 [迁移状态](KOTLIN_MIGRATION_STATUS.md)；最新验收见 [2026-11-28 可用性验收报告](../docs/superpowers/handoffs/2026-11-28-usability-validation-report.md)，后续战斗阶段见 [计划](../docs/superpowers/plans/2026-11-27-post-p3-team-plan.md)。双版本构建通过不代表 26.3 游戏输入已验证。
 
 **玩家绑定设置 + 游戏内女仆菜单 + 聊天栏对话 + 桌宠隐退已落地（2026-09-19）**——见 `HANDOVER.md` §2026-09-19 节。
 
@@ -82,7 +82,7 @@ SmartMaid 是**桌面宠物 DeskPet 的 Minecraft 侧搭档**——女仆的 AI 
 - **干跑查询 `craft_check`（M6-a）**：不消耗材料的配方预检——逐项回报「需要什么材料 / 女仆现有多少 / 够不够」（`options/need/have/ok`，支持 tag 类配方如「任意木板×3」）。桌宠侧 NLU 靠它在自动合成前判断并向用户解释缺料
 - **物品索引下发 `item_index`（M6-b）**：握手后把「当前语言的物品显示名 → `minecraft:id`」的完整映射表推给桌宠（客户端 `I18n` 取名，覆盖 mod 物品），桌宠即可本地做中文/拼音模糊匹配（语音「稿子」→「镐子」）；专用服务端无语言资源时自动跳过
 - **桌宠联动下行 (M5-a)**：女仆事件按 20s 窗口聚合落到 `<游戏目录>/deskpet/maid/YYYYMMDD-HHMM.jsonl`（事件 type 复用桌宠已认识的 `damage` / `summary`，桌宠侧零改动渲染中文）；状态快照随窗口附带于 `maid` 字段
-- **桌宠联动上行 (M5-b)**：JDK 25 内置 WebSocket Client 连桌宠 `ws://127.0.0.1:21420`，5s 心跳 + 指数退避（1s→30s）+ 可选 token 握手；上行 `hello`/`perception`/`event`/`command_result`/`pong`，下行 `command`/`speak`/`animation`/`ping`；回调线程铁律——一律 `server.execute()` 切回服务端线程再碰世界
+- **桌宠联动上行 (M5-b)**：JDK 25 内置 WebSocket Client 连桌宠 `ws://127.0.0.1:21420`，默认关闭、仅集成服使用；启用时须通过非空共享 token 握手（桌宠返回 `hello_ack.ok: true`），5s 心跳 + 指数退避（1s→30s）；上行 `hello`/`perception`/`event`/`command_result`/`pong`，下行 `command`/`speak`/`animation`/`ping`；回调线程铁律——一律 `server.execute()` 切回服务端线程再碰世界
 - **感知增量 diff (M-P1)**：差异只发 `{changed, removed}`，接收方递归合并；首帧全量、断线 reset；真机 5761B → 971B，降 **83.1%**
 - **寻路降级（挖方块 + 搭路）**：原版寻路失败 / 路径没真正到目标（被墙水阻断） / 明显绕远（路径节点 > 直线距离×3）时，自动切换到**物理直线路径**——直线朝目标走，途中遇 2 格以上墙/头顶挡就**挖掉**、遇 1 格台阶直接跳、遇深沟/水面/需向上就**搭方块**（只耗普通建材，不浪费贵重物品）；直线过程中每 40 tick 重评估原版寻路，代价回落到阈值内自动**切回正常寻路**（动态可逆）
 - **挖掘能力对齐玩家（2026-09-21，真机验证通过）**：挖掘执行器重构为"玩家准星命中哪个方块挖哪个"——`MaidActions.lineHit` 返回视线命中的第一个方块：
@@ -119,7 +119,7 @@ SmartMaid 是**桌面宠物 DeskPet 的 Minecraft 侧搭档**——女仆的 AI 
 | 项 | 26.2 线 | 26.3 线 |
 |---|---|---|
 | Minecraft | 26.2（`~26.2`） | 26.3（`~26.3`） |
-| 加载器 | 元数据 >= 0.18.4；构建配置 0.19.3 | 元数据 >= 0.18.4；构建配置 0.19.5 |
+| Fabric Loader | `0.19.5+`（构建默认 `0.19.5`） | `0.19.5+`（构建默认 `0.19.5`） |
 | 前置 | Fabric API `0.161.0+26.2` | Fabric API `0.161.0+26.3` |
 | 内置动画库 | Player Animation Library `1.2.6` | Player Animation Library `1.2.7` |
 | Java | >= 25（JDK 25 构建） | >= 25（JDK 25 构建） |
@@ -141,7 +141,7 @@ $env:JAVA_HOME = '<本机 JDK 25 安装目录>'
 .\gradlew.bat --offline --no-daemon --console=plain clean build '-Pmc_series=26.3' '-Pminecraft_version=26.3' '-Ploader_version=0.19.5' '-Ploom_version=1.18.4' '-Pfabric_api_version=0.161.0+26.3'
 ```
 
-双版本 Wrapper 构建均已实跑，当前各 7 suites / 37 tests 全通过。Kotlin 生产代码统一使用 Gradle 构建，旧 `compile_check.py --package` 的纯 javac 流程不是当前发布入口。离线执行需本机已有依赖缓存；首次下载按本机网络环境准备。
+当前双版本构建与 Loader 校验流程见 [Loom 操作卡](../docs/superpowers/handoffs/2026-11-24-loom-test-runbook.md#5-构建与门禁) 与 [GitHub Actions 工作流](../.github/workflows/smartmaid-build.yml)。PR #1 本地修复候选（受测 checkout `394818096105cc70d6e146ff8e374525bf48d015`）的构建、JAR 哈希和隔离专服 smoke 记录见 [2026-11-29 修复计划验收记录](../docs/superpowers/handoffs/2026-11-29-pr1-review-fixes-report.md)；该候选未推送，报告不代表 hosted CI 或游戏内验收。以上是已有依赖缓存时的构建命令；首次下载去掉 `--offline`。2026-11-28 的历史基线（生产/JUnit `ae0d558`）双版本各 15 suites / 61 tests，无失败、错误或跳过，保留为历史记录。Kotlin 生产代码统一使用 Gradle 构建，旧 `compile_check.py --package` 的纯 javac 流程不是当前发布入口。
 
 产物在 `build/libs/`；两个版本的文件名可能相同，下一轮 clean 前分别归档 jar 和测试 XML，避免覆盖。玩家安装时选择对应版本的 jar，并安装上表声明的外部依赖。客户端开发验收使用模块下 `run`，完整归档及门禁步骤见 [Loom 测试操作卡](../docs/superpowers/handoffs/2026-11-24-loom-test-runbook.md)。
 
@@ -219,8 +219,8 @@ $env:JAVA_HOME = '<本机 JDK 25 安装目录>'
 
 ## 数据存储
 
-- **女仆装备 / 物品栏 / 任务队列**：`<存档>/smartmaid/maids/<玩家UUID>.dat`（NBT 压缩文件，自动读写）
-  —— **按存档隔离**，多存档互不串档；旧版 `config/smartmaid/maids/` 下的同名文件**首次读取时自动迁移**过来
+- **女仆装备 / 物品栏 / 任务队列**：`<存档>/smartmaid/maids/<玩家UUID>-<女仆UUID>.dat`（NBT 压缩快照）。`<玩家UUID>.latest` 记录重召时应恢复的快照，不是召唤锁。当前女仆尚未移除时，同一玩家不能跨维度重复召唤；正常移除后仍可重召并恢复数据。
+  —— **按存档隔离**。首次迁移优先复制世界目录中的旧 `<玩家UUID>.dat`，其次才读旧版 `config/smartmaid/maids/`；复制失败可只读回退，旧文件不会被覆盖或删除。
 - **女仆设置**（与玩家绑定）：`<游戏目录>/config/smartmaid/settings/<玩家UUID>.json`（菜单修改自动保存）
 - **AI 任务配置**：`<游戏目录>/config/smartmaid/maids/<玩家UUID>.cfg`
 - **模组配置**：`<游戏目录>/config/smartmaid/main.json`（调试开关、命令权限、背包自动整理等；首次运行自动生成）
@@ -325,8 +325,15 @@ config/smartmaid/
 ├── clienttest.json        ★客户端自动化测试脚本（GUI / 键位，进世界后自动执行）
 ├── settings/<UUID>.json   ★玩家绑定设置（女仆菜单修改自动保存）
 └── maids/<UUID>.cfg         AI 任务配置（持久化任务）
-<存档>/smartmaid/maids/<UUID>.dat   ★背包 / 装备 / 任务队列存档（按存档隔离；旧 config 位置自动迁移）
+<存档>/smartmaid/maids/<玩家UUID>-<女仆UUID>.dat   ★背包 / 装备 / 任务队列快照
+<存档>/smartmaid/maids/<玩家UUID>.latest         ★重召恢复用的快照指针
 ```
+
+### 桌宠 WebSocket 配置
+
+- 文件遥测的 `enabled` 与 WebSocket 的 `ws.enabled` 是独立开关，默认均为 `false`。旧配置缺失相应开关或整个 `ws` 对象时，不会自动启用；只接受 JSON 布尔值 `true`。
+- 启用 WebSocket 时必须设置非空 `ws.token`，并与桌宠端一致。回环地址（例如 `ws://127.0.0.1:21420`）可使用 `ws://`。非回环地址默认必须用 `wss://`；只有明确设为 `ws.allowInsecure: true` 才开放远端明文。该选项默认关闭，且不豁免 token 要求。
+- 桌宠必须返回带布尔值 `"ok": true` 的 `hello_ack` 后才能下发指令。游戏服务端定期重读 WebSocket 设置；禁用、轮换 token、变更地址或传输策略都会撤销旧连接。文件遥测配置仍在启动时加载。
 
 ## 工具脚本
 

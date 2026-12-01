@@ -1,0 +1,8 @@
+# Keep wrapper syntax native to each launcher; normalize only the reviewed CRLF files.
+/SmartMaid/gradlew text eol=lf
+/SmartMaid/gradlew.bat text eol=crlf
+/SmartMaid/tools/autotest.combat-w1.json text eol=lf
+/SmartMaid/tools/autotest.combat-w1w2w3.json text eol=lf
+/SmartMaid/tools/autotest.combat-w2.json text eol=lf
+/SmartMaid/tools/autotest.combat-w3.json text eol=lf
+/docs/superpowers/plans/2026-11-27-post-p3-team-plan.md text eol=lf
