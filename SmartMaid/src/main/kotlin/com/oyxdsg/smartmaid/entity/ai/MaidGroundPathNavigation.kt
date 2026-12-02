@@ -1,6 +1,7 @@
 package com.oyxdsg.smartmaid.entity.ai
 
 import com.oyxdsg.smartmaid.entity.SmartMaidEntity
+import com.oyxdsg.smartmaid.entity.ai.maidtask.AttackTask
 import net.minecraft.core.BlockPos
 import net.minecraft.world.entity.Entity
 import net.minecraft.world.entity.Mob
@@ -56,7 +57,7 @@ class MaidGroundPathNavigation(mob: Mob, level: Level) : GroundPathNavigation(mo
         if (unknownTarget == pos && maid.tickCount < retryUnknownAt) return null
         unknownTarget = null
 
-        val allowStraight = !maid.isCombatActive() && !straightNav.recentlyGaveUp(maid.tickCount)
+        val allowStraight = !isCombatNavigation(maid) && !straightNav.recentlyGaveUp(maid.tickCount)
         val ground = terrain(maid, pos)
         if (allowStraight && ground == GapProbeResult.CLEAR && straightNav.target() == pos &&
             maid.tickCount - lastStraightEval < STRAIGHT_EVAL_INTERVAL
@@ -130,7 +131,7 @@ class MaidGroundPathNavigation(mob: Mob, level: Level) : GroundPathNavigation(mo
         if (target != null) {
             // Recheck newly visible columns before any straight movement, dig or placement.
             // Let the requesting goal/task retry A* before marking a gap as terminal.
-            if (maid.isCombatActive() || terrain(maid, target) != GapProbeResult.CLEAR) {
+            if (isCombatNavigation(maid) || terrain(maid, target) != GapProbeResult.CLEAR) {
                 stopWithFallback()
                 return
             }
@@ -139,6 +140,9 @@ class MaidGroundPathNavigation(mob: Mob, level: Level) : GroundPathNavigation(mo
         }
         super.tick()
     }
+
+    private fun isCombatNavigation(maid: SmartMaidEntity): Boolean =
+        maid.isCombatActive() || maid.maidTaskManager.currentTask() is AttackTask
 
     private fun terrain(maid: SmartMaidEntity, target: BlockPos): GapProbeResult {
         val from = maid.blockPosition()

@@ -1,5 +1,5 @@
 [
-  { "__comment": "P3 战斗约束补强：攻击任务真实造成伤害期间，不挖墙、不搭路；给足石料也不能被消耗。" },
+  { "__comment": "验证玩家下达攻击任务后，直线导航不会尝试挖掘或搭路，并检查标记方块与石料库存。" },
   { "id": "p3.c3.place", "place": [82.5, 66.0, 90.5] },
   { "id": "p3.c3.clear", "run": "fill 78 66 86 88 69 94 minecraft:air" },
   { "id": "p3.c3.floor", "run": "fill 78 64 86 88 65 94 minecraft:stone" },
@@ -7,9 +7,11 @@
   { "id": "p3.c3.marker", "run": "setblock 84 66 92 minecraft:stone" },
   { "id": "p3.c3.give", "give": { "minecraft:stone": 16 } },
   { "id": "p3.c3.cow", "run": "summon minecraft:cow 86 66 90" },
-  { "id": "p3.c3.attack", "run": "maidtasks attack 60 cow", "source": "player", "expectResult": 1, "expectTask": "attack", "recordTicks": 80 },
+  { "id": "p3.c3.attack", "run": "maidtasks attack 60 cow", "source": "player", "expectResult": 1, "expectTask": "attack", "recordCombat": 80 },
+  { "id": "p3.c3.nav", "check": { "combat": { "minSamples": 80, "engagedSamplesMax": 0, "digAttemptsMax": 0, "placeAttemptsMax": 0 } } },
   { "id": "p3.c3.wait", "wait": 6 },
   { "id": "p3.c3.wall-check", "check": { "block": { "at": "lastRun", "is": "minecraft:stone" } } },
   { "id": "p3.c3.stone-check", "check": { "inv": { "item": "minecraft:stone", "is": 16 } } },
-  { "id": "p3.c3.stop", "run": "maidtasks stop", "source": "player", "expectResult": 1 }
+  { "__comment": "清理剩余任务。攻击任务如果已经结束，stop 可返回 0。" },
+  { "id": "p3.c3.stop", "run": "maidtasks stop", "source": "player" }
 ]
