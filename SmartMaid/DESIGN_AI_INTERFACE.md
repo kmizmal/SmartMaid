@@ -13,7 +13,7 @@
 4. **女仆 = 玩家延续**——背包仍走 41 格布局、主手 = 热键0、副手任意物品的既有规则。
 5. **命令参数全部用 MC 原生类型**——槽位用数字/单词（`word()`）、物品用 `IdentifierArgument`、坐标用 `BlockPosArgument`，**不用自定义 ArgumentType、不用冒号槽位**（避免命令树同步崩溃与输入坑）。
 
-## 二、总体架构（三层 + 一桥 + 一联动）
+## 二、总体架构（三层架构 + 一个通信桥 + 一套联动机制）
 
 ```
 [AI 通道] 桌宠 WebSocket（M5-a 下行 + M5-b 上行）/ /maidai <json>（当前）/ /maidtasks 命令（当前）
@@ -80,7 +80,7 @@
 | `chestput [count]` | 主手物品放入已打开箱子：**优先同类可堆叠（智能 maxStackSize）→ 其次空槽**；满则留主手 + 提示 |
 | `chesttake [slot] [count]` | 从已打开箱子取物品到主手（slot 缺省 = 首个非空） |
 
-> `chestopen` 找不到容器 → 气泡"附近没有箱子"；未 open 就 put/take → 提示"先 chestopen"；箱子被移走 → 提示"箱子不在了"。
+> `chestopen` 找不到容器 → 气泡"附近没有箱子"；未 open 就 put/take → 提示"先   chestopen"；箱子被移走 → 提示"箱子不在了"。
 
 ### 4.3 基础指令（原子动作）
 
@@ -253,7 +253,7 @@ entity/SmartMaidEntity.java       实体（+ ContainerUser + perceptionModule）
 - **端点**：`ws://127.0.0.1:21420`（仅本机绑定）
 - **角色**：模组 = Client（`MaidWsClient`，JDK 25 内置 `java.net.http.WebSocket`，零依赖）；桌宠 = Server
 - **协议**：JSON 文本帧
-- **握手**：可选 token（`config/smartmaid/bridge.json` + 桌宠 `config.py` 同步；留空则不校验，仅绑本机做基本安全）
+- **握手**：WebSocket 默认禁用，只在集成服连接。显式启用时，两端必须配置同一非空 token；桌宠先校验 `hello.token`，只在匹配后回复 `{"type":"hello_ack","ok":true}`。缺少布尔值 `true` 的 ACK 会被拒绝，未完成握手不处理指令。旧版桌宠服务端需先升级其 token 校验和 ACK，再启用模组端；不兼容时保持关闭。
 - **心跳**：桌宠每 5s 发 `{"type":"ping","t":<ms>}`，模组回复 `{"type":"pong","t":<ms>}`；RTT 稳定 ~10ms（真机测量）
 - **重连**：指数退避 1s → 2s → 4s → ... → 30s 上限，连接断开立即启动
 - **生命周期**：注册在 `ServerLifecycleEvents.SERVER_STARTED`，SERVER_STOPPED 释放 OUTBOX / 关 ws
@@ -283,24 +283,20 @@ entity/SmartMaidEntity.java       实体（+ ContainerUser + perceptionModule）
 
 ### 13.3 配置
 
-**模组侧 `config/smartmaid/bridge.json`**（首次自动生成）：
+**模组侧 `config/smartmaid/bridge.json`** 首次生成时，文件遥测和 WebSocket 独立关闭。下例只启用本机 WebSocket；需要文件遥测时再将顶层 `enabled` 设为 `true`。不要原样使用占位符：
+
 ```json
 {
-  "enabled": true,
+  "enabled": false,
   "deskpetDir": "",
   "windowTicks": 400,
   "ws": {"enabled": true, "url": "ws://127.0.0.1:21420",
-         "token": "", "heartbeatSec": 5, "perceptionIntervalMs": 750}
+         "token": "<YOUR_SHARED_TOKEN>", "allowInsecure": false,
+         "heartbeatSec": 5, "perceptionIntervalMs": 750}
 }
 ```
 
-**桌宠侧 `desktop-pet/config.py`** 常量：
-```python
-MAID_LINK_ENABLED = True
-MAID_LINK_PORT = 21420
-MAID_LINK_TOKEN = ""  # 留空不校验
-MAID_LINK_PERCEPTION_INTERVAL_MS = 750
-```
+**桌宠侧**：在支持 `hello_ack.ok` 的版本中显式启用服务，校验与模组一致的非空 token（旧配置名 `MAID_LINK_TOKEN`），并匹配监听地址和端口。回环地址可用 `ws://`；远端必须使用 `wss://`，除非明确设置 `ws.allowInsecure: true`。此例外不会免除 token 校验，但会使 token 与消息在网络中以明文传输，可能被窃听或篡改；保持默认 `false`。
 
 ### 13.4 下行文件通道（M5-a，感知 → 桌宠）
 
@@ -324,7 +320,7 @@ MAID_LINK_PERCEPTION_INTERVAL_MS = 750
 
 ### 13.5 `item_index` 物品索引下发（NLU 支持）
 
-握手成功后（收到 `hello_ack`）由模组**下发一次**，把「当前语言的物品显示名 → `minecraft:id`」整表交给桌宠：
+握手成功后（收到 `hello_ack`）由模组**下发一次**，把「当前语言的物品显示名 → `minecraft:id`」的完整映射表交给桌宠：
 
 ```json
 {"type":"item_index","count":1523,
@@ -408,7 +404,7 @@ app.maid_link_connected                              # bool，本轮 WS 是否�
 ### 13.8 已知约束 / 待修
 
 - ~~**伤害事件 `target:"?"`**~~（DEVELOPMENT_ISSUES §问题 5，**已修复** 2026-09-10）：`SmartMaidEntity` 覆写 26.2 `hurtServer` 最早阶段缓存攻击者（`getRecentAttacker()`）+ `PerceptionModule.attackerLabel()` 类型映射表；`target` 输出 Player 名 / Projectile 射手 / 实体短名，未知写 `unknown`，遥测降级 NORMAL
-- **handshake token 留空**：单机不校验；上线时建议加 token
+- **历史说明已失效**：当前版本即使在单机回环连接也要求非空共享 token 与肯定 ACK，配置见 §13.3。
 - **`speak` 不支持 TTS**：当前仅气泡，桌宠侧 TTS 自行实现（与本模组解耦）
 
 ---
