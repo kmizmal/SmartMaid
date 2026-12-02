@@ -142,15 +142,7 @@ object MaidTaskCommand {
         root.then(Commands.literal("store").executes {
             dispatch(it.source, OneShotTask("store", "已收纳主手物品") {
                 withMaid(it.source) { maid ->
-                    val hand = maid.mainHandItem
-                    if (!hand.isEmpty) {
-                        val left = MaidActions.storeToBackpack(maid, hand, 1)
-                        // 主手槽 0 是女仆背包的一部分；setItemInHand 改的是实体装备栏，
-                        // 不会清掉背包源槽，会造成复制。这里直接写回背包槽位。
-                        maid.getMaidInventory().setItem(0, left)
-                        maid.getMaidInventory().setChanged()
-                        maid.syncInventoryArmor()
-                    }
+                    MaidActions.storeMainHand(maid)
                 }
             })
         })

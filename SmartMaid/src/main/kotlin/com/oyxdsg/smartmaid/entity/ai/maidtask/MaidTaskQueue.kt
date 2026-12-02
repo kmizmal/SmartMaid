@@ -10,6 +10,17 @@ class MaidTaskQueue {
     fun findById(id:String)=findIn(shortQueue,id)?:findIn(longQueue,id)
     fun enqueue(task:QueuedTask)=enqueue(task,false)
     fun enqueue(task:QueuedTask,front:Boolean):Boolean { val q=list(task.queue);if(q.size>=capacity(task.queue))return false;task.state=State.QUEUED;task.pauseReason=null;if(front)q.add(0,task)else q.add(task);reindex(task.queue);return true }
+    // A saved list can include one active/paused item in addition to a full pending queue.
+    // Preserve that extra item without choosing current ahead of the SHORT-first scheduler.
+    internal fun restorePending(task: QueuedTask): Boolean {
+        val q = list(task.queue)
+        if (q.size >= capacity(task.queue) + 1) return false
+        task.state = State.QUEUED
+        task.pauseReason = null
+        q.add(task)
+        reindex(task.queue)
+        return true
+    }
     fun peekNext()=shortQueue.firstOrNull()?:longQueue.firstOrNull()
     fun startNext(tick: Long): QueuedTask? = peekNext()?.takeIf { activate(it, tick) }
 

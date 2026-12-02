@@ -50,8 +50,6 @@ open class MaidTaskManager internal constructor(
     private val completing = Collections.newSetFromMap(IdentityHashMap<QueuedTask, Boolean>())
     /** Runtime IDs whose task has already suspended and released active controls. */
     private val suspendedIds = HashSet<String>()
-    /** Entries restored directly into the current slot still need the ordinary start/restore path. */
-    private val pendingActivationIds = HashSet<String>()
     /** 时间窗去重：mutexKey → 最近一次入队的 tick（§8.4）。 */
     private val recentKeys = HashMap<String, Long>()
 
@@ -303,7 +301,6 @@ open class MaidTaskManager internal constructor(
             val task = this.runtimeTasks.remove(entry.id())
             val started = this.startedIds.remove(entry.id())
             val suspended = this.suspendedIds.remove(entry.id())
-            this.pendingActivationIds.remove(entry.id())
             entry to task.takeIf { started && !suspended }
         }
         for ((entry, task) in removed) stopSafely(task, entry)
@@ -414,10 +411,6 @@ open class MaidTaskManager internal constructor(
             startNextLoop()
         }
         val cur = this.queue.current() ?: return
-        if (cur.id() in this.pendingActivationIds && !startSelected(cur)) {
-            if (this.queue.current() == null) startNextLoop()
-            return
-        }
         val task = this.runtimeTasks[cur.id()]
         if (task == null) {
             MaidDebug.log("运行时任务缺失，跳过: " + cur.cmd())
@@ -530,7 +523,6 @@ open class MaidTaskManager internal constructor(
         this.runtimeTasks.remove(cur.id())
         this.startedIds.remove(cur.id())
         this.suspendedIds.remove(cur.id())
-        this.pendingActivationIds.remove(cur.id())
         this.ticks = 0
         this.lastToken = null
         this.noProgressTicks = 0
@@ -562,7 +554,6 @@ open class MaidTaskManager internal constructor(
         val task = this.runtimeTasks[id] ?: return skip("运行时任务缺失")
         if (id in this.startedIds) {
             this.suspendedIds.remove(id)
-            this.pendingActivationIds.remove(id)
             this.ticks = 0
             MaidDebug.log("任务恢复: ${entry.cmd()} (${entry.queue()})")
             return true
@@ -587,7 +578,6 @@ open class MaidTaskManager internal constructor(
                     task.restoreState(progress)
                 }
             } || !stillCurrent()) return false
-        this.pendingActivationIds.remove(id)
         MaidDebug.log("任务开始: ${entry.cmd()} (${entry.queue()})")
         return true
     }
@@ -661,7 +651,6 @@ open class MaidTaskManager internal constructor(
         this.runtimeTasks.clear()
         this.startedIds.clear()
         this.suspendedIds.clear()
-        this.pendingActivationIds.clear()
         this.recentKeys.clear()
         if (tasks == null || tasks.getIntOr("version", 0) <= 0) {
             return 0
@@ -674,17 +663,13 @@ open class MaidTaskManager internal constructor(
 
     private fun loadList(list: ListTag, kind: QueueKind, factory: TaskFactory): Int {
         var n = 0
-        val capacity = if (kind == QueueKind.LONG) MaidTaskQueue.LONG_CAPACITY else MaidTaskQueue.SHORT_CAPACITY
-        // Saved lists may contain the running entry plus a full pending queue. Recreate the head
-        // as the deferred current item so it does not consume a pending slot on load.
-        val restoreHeadAsCurrent = list.size > capacity && this.queue.current() == null
         for (i in list.indices) {
-            if (addLoaded(list.getCompoundOrEmpty(i), kind, factory, restoreHeadAsCurrent && i == 0)) n++
+            if (addLoaded(list.getCompoundOrEmpty(i), kind, factory)) n++
         }
         return n
     }
 
-    private fun addLoaded(it: CompoundTag, kind: QueueKind, factory: TaskFactory, restoreAsCurrent: Boolean): Boolean {
+    private fun addLoaded(it: CompoundTag, kind: QueueKind, factory: TaskFactory): Boolean {
         val cmd = it.getStringOr("cmd", "")
         val params = parseJson(it.getStringOr("params", "{}"))
         val task = try {
@@ -716,13 +701,9 @@ open class MaidTaskManager internal constructor(
         qt.runAttempts = it.getIntOr("attempts", 0)
         val prog = it.getStringOr("progress", "")
         if (prog.isNotEmpty()) qt.progress = parseJson(prog)
-        if (!this.queue.enqueue(qt, false)) return false
-        if (restoreAsCurrent && this.queue.current() == null) {
-            if (!this.queue.activate(qt, this.gameTick)) {
-                this.queue.remove(kind, id)
-                return false
-            }
-            this.pendingActivationIds.add(id)
+        if (!this.queue.restorePending(qt)) {
+            SmartMaid.LOGGER.warn("恢复任务队列超过容量，跳过该项: kind={} id={}", kind, id)
+            return false
         }
         this.runtimeTasks[id] = task
         return true

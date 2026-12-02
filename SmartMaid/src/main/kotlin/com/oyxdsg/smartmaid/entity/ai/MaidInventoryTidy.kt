@@ -42,9 +42,10 @@ object MaidInventoryTidy {
 
     /** 背包区（0-35）是否已无空槽。 */
     @JvmStatic
-    fun isStorageFull(maid: SmartMaidEntity): Boolean {
-        val inv = maid.getMaidInventory()
-        for (i in 0 until STORAGE_SLOTS) {
+    fun isStorageFull(maid: SmartMaidEntity): Boolean = isStorageFull(maid.getMaidInventory(), 0)
+
+    private fun isStorageFull(inv: SimpleContainer, startIndex: Int): Boolean {
+        for (i in startIndex.coerceIn(0, STORAGE_SLOTS) until STORAGE_SLOTS) {
             if (inv.getItem(i).isEmpty) return false
         }
         return true
@@ -55,10 +56,12 @@ object MaidInventoryTidy {
      * @return true 表示这次整理有动作（合并过或丢过），调用方应重试放入
      */
     @JvmStatic
-    fun tidyIfStuck(maid: SmartMaidEntity): Boolean {
+    fun tidyIfStuck(maid: SmartMaidEntity): Boolean = tidyIfStuck(maid, 0)
+
+    internal fun tidyIfStuck(maid: SmartMaidEntity, startIndex: Int): Boolean {
         if (maid.level().isClientSide || !SmartMaidConfig.autoTidyWhenFull()) return false
-        if (!isStorageFull(maid)) return false
-        val r = tidy(maid)
+        if (!isStorageFull(maid.getMaidInventory(), startIndex)) return false
+        val r = tidy(maid.getMaidInventory(), startIndex) { dropBehind(maid, it) }
         if (r.freed()) {
             MaidDebug.log("背包整理: 合并 " + r.merged + " 件 / 丢弃垃圾 " + r.dropped + " 件")
             return true
@@ -73,16 +76,20 @@ object MaidInventoryTidy {
     fun tidy(maid: SmartMaidEntity): Result {
         if (maid.level().isClientSide) return Result(0, 0)
         val inv = maid.getMaidInventory()
-        val merged = mergeStacks(inv)
-        val dropped = dropJunk(maid, inv)
+        return tidy(inv, 0) { dropBehind(maid, it) }
+    }
+
+    internal fun tidy(inv: SimpleContainer, startIndex: Int, drop: (ItemStack) -> Unit): Result {
+        val merged = mergeStacks(inv, startIndex)
+        val dropped = dropJunk(inv, startIndex, drop)
         if (merged > 0 || dropped > 0) inv.setChanged()
         return Result(merged, dropped)
     }
 
     /** 把后面的同类堆叠合并进前面的槽，腾出空槽；返回合并的物品总数。 */
-    private fun mergeStacks(inv: SimpleContainer): Int {
+    private fun mergeStacks(inv: SimpleContainer, startIndex: Int): Int {
         var merged = 0
-        for (i in 0 until STORAGE_SLOTS) {
+        for (i in startIndex.coerceIn(0, STORAGE_SLOTS) until STORAGE_SLOTS) {
             val dst = inv.getItem(i)
             if (dst.isEmpty) continue
             val max = dst.maxStackSize
@@ -103,12 +110,12 @@ object MaidInventoryTidy {
     }
 
     /** 丢弃全部垃圾，返回丢弃件数。 */
-    private fun dropJunk(maid: SmartMaidEntity, inv: SimpleContainer): Int {
+    private fun dropJunk(inv: SimpleContainer, startIndex: Int, drop: (ItemStack) -> Unit): Int {
         var dropped = 0
-        for (i in 0 until STORAGE_SLOTS) {
+        for (i in startIndex.coerceIn(0, STORAGE_SLOTS) until STORAGE_SLOTS) {
             val stack = inv.getItem(i)
             if (!isJunk(stack)) continue
-            dropBehind(maid, stack.copy())
+            drop(stack.copy())
             dropped += stack.count
             inv.setItem(i, ItemStack.EMPTY)
         }

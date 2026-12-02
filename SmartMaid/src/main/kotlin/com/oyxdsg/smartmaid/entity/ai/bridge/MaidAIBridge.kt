@@ -455,14 +455,7 @@ object MaidAIBridge {
                 }
             }
             "store" -> OneShotTask("store", "已收纳主手物品") {
-                val hand = maid.mainHandItem
-                if (!hand.isEmpty) {
-                    val left = MaidActions.storeToBackpack(maid, hand, 1)
-                    // 主手槽 0 属于女仆背包；setItemInHand 只改装备栏，源槽不清会造成复制。
-                    maid.getMaidInventory().setItem(0, left)
-                    maid.getMaidInventory().setChanged()
-                    maid.syncInventoryArmor()
-                }
+                MaidActions.storeMainHand(maid)
             }
             "drop" -> OneShotTask("drop", "已丢出") {
                 val hand = maid.mainHandItem

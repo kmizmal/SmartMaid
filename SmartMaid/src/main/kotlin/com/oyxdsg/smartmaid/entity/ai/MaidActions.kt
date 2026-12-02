@@ -139,8 +139,31 @@ object MaidActions {
     @JvmStatic
     fun storeToBackpack(maid: SmartMaidEntity, stack: ItemStack, startIndex: Int): ItemStack {
         val inv = maid.getMaidInventory()
+        return storeToBackpack(inv, stack, startIndex) { MaidInventoryTidy.tidyIfStuck(maid, it) }
+    }
+
+    /** 收纳实际主手源槽；整个操作（包括整理）都不得写入源槽 0。 */
+    @JvmStatic
+    fun storeMainHand(maid: SmartMaidEntity) {
+        storeMainHand(maid.getMaidInventory()) { MaidInventoryTidy.tidyIfStuck(maid, it) }
+        // 装备栏只是槽 0 的视图；即便旧视图的物品相同但数量不同，也重新绑定。
+        maid.setItemSlot(EquipmentSlot.MAINHAND, maid.getMaidInventory().getItem(0))
+        maid.syncInventoryArmor()
+    }
+
+    internal fun storeMainHand(inv: SimpleContainer, tidy: (Int) -> Boolean) {
+        val hand = inv.getItem(0)
+        if (hand.isEmpty) return
+        val left = storeToBackpack(inv, hand, 1, tidy)
+        inv.setItem(0, left)
+        inv.setChanged()
+    }
+
+    internal fun storeToBackpack(
+        inv: SimpleContainer, stack: ItemStack, startIndex: Int, tidy: (Int) -> Boolean
+    ): ItemStack {
         var remaining = tryInsert(inv, stack, startIndex)
-        if (!remaining.isEmpty && MaidInventoryTidy.tidyIfStuck(maid)) {
+        if (!remaining.isEmpty && tidy(startIndex)) {
             remaining = tryInsert(inv, remaining, startIndex)
         }
         inv.setChanged()
@@ -163,7 +186,7 @@ object MaidActions {
                 remaining.shrink(room)
             }
         }
-        for (i in 0 until 36) {
+        for (i in startIndex.coerceIn(0, 36) until 36) {
             if (remaining.isEmpty) {
                 break
             }

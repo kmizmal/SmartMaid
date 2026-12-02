@@ -137,14 +137,145 @@ class MaidTaskManagerRepeatTest {
                 }
             })
         }
-        val manager = MaidTaskManager(null)
+        val manager = MaidTaskManager(null, restoreDriver)
+        val ids = (0..MaidTaskQueue.SHORT_CAPACITY).map { "saved-$it" }
 
-        assertEquals(MaidTaskQueue.SHORT_CAPACITY + 1, manager.loadFromTag(saved) { _, _, _, _ -> Round(done = false) })
+        assertEquals(ids.size, manager.loadFromTag(saved) { _, _, _, _ -> Round(done = false) })
 
-        assertEquals("saved-0", manager.queue().current()?.id())
-        assertEquals(MaidTaskQueue.SHORT_CAPACITY, manager.queue().shortSize())
+        assertNull(manager.queue().current(), "restore must leave scheduling to the next tick")
+        assertEquals(ids, manager.queue().shortItems().map { it.id() })
+        assertEquals(ids, savedIds(manager, "shortTerm"))
         val roundTrip = CompoundTag().also(manager::saveToTag)
-        assertEquals(MaidTaskQueue.SHORT_CAPACITY + 1, roundTrip.getListOrEmpty("shortTerm").size)
+        val reloaded = MaidTaskManager(null, restoreDriver)
+        assertEquals(ids.size, reloaded.loadFromTag(roundTrip) { _, _, _, _ -> Round(false) })
+        reloaded.tick()
+        assertEquals("saved-0", reloaded.queue().current()?.id())
+        assertEquals(ids.drop(1), reloaded.queue().shortItems().map { it.id() })
+        assertEquals(ids, savedIds(reloaded, "shortTerm"))
+        assertFalse(reloaded.enqueueTask(Round(), "extra", "extra", JsonObject(), QueueKind.SHORT, false, null).ok)
+    }
+
+    private val restoreDriver = object : MaidTaskManager.TaskDriver {
+        override fun canStart(task: MaidAITask) = true
+        override fun start(task: MaidAITask) = Unit
+        override fun tick(task: MaidAITask) = Unit
+    }
+
+    private fun savedQueue(longCount: Int, shortCount: Int): CompoundTag = CompoundTag().apply {
+        putInt("version", MaidTaskManager.TASKS_VERSION)
+        fun entries(prefix: String, count: Int) = ListTag().apply {
+            repeat(count) { index ->
+                add(CompoundTag().apply {
+                    putString("id", "$prefix-$index")
+                    putString("cmd", "collect")
+                    putString("params", "{}")
+                })
+            }
+        }
+        put("longTerm", entries("long", longCount))
+        put("shortTerm", entries("short", shortCount))
+    }
+
+    private fun savedIds(manager: MaidTaskManager, key: String): List<String> =
+        CompoundTag().also(manager::saveToTag).getListOrEmpty(key).let { entries ->
+            entries.indices.map { entries.getCompoundOrEmpty(it).getStringOr("id", "") }
+        }
+
+    @Test
+    fun `restored paused long overflow cannot steal the running short task`() {
+        val original = MaidTaskManager(null, restoreDriver)
+        val guard = object : MaidAITask("guard") {
+            override fun canStart(maid: SmartMaidEntity) = true
+            override fun start(maid: SmartMaidEntity) = Unit
+            override fun tick(maid: SmartMaidEntity) = Unit
+            override fun isDone() = false
+            override fun isContinuous() = true
+            override fun result() = "guarding"
+        }
+        assertTrue(original.enqueueTask(guard, "guard", "guard", JsonObject(), QueueKind.LONG, false, null).ok)
+        original.tick()
+        repeat(4) { index ->
+            assertTrue(original.enqueueTask(Round(false), "long-$index", "test-$index", JsonObject(), QueueKind.LONG, false, null).ok)
+        }
+        assertTrue(original.enqueueTask(Round(false), "short", "test-short", JsonObject(), QueueKind.SHORT, false, null).ok)
+        assertTrue(original.pauseCurrent())
+        original.tick()
+        assertEquals("short", original.queue().current()?.id())
+        val longOrder = listOf("guard", "long-0", "long-1", "long-2", "long-3")
+        assertEquals(longOrder, savedIds(original, "longTerm"))
+        val saved = CompoundTag().also(original::saveToTag)
+        val manager = MaidTaskManager(null, restoreDriver)
+
+        assertEquals(6, manager.loadFromTag(saved) { _, cmd, _, _ -> if (cmd == "guard") guard else Round(false) })
+        assertEquals(longOrder, savedIds(manager, "longTerm"))
+        manager.tick()
+        repeat(10) { manager.tick() }
+        assertEquals("short", manager.queue().current()?.id())
+        assertEquals(longOrder, manager.queue().longItems().map { it.id() })
+        assertFalse(manager.enqueueTask(Round(), "extra-long", "extra-long", JsonObject(), QueueKind.LONG, false, null).ok)
+        manager.cancel()
+        manager.tick()
+        assertEquals("guard", manager.queue().current()?.id())
+        assertEquals(longOrder.drop(1), manager.queue().longItems().map { it.id() })
+    }
+
+    @Test
+    fun `restore preserves simultaneous long and short overflow in order`() {
+        val manager = MaidTaskManager(null, restoreDriver)
+        val saved = savedQueue(longCount = 5, shortCount = 17)
+
+        assertEquals(22, manager.loadFromTag(saved) { _, _, _, _ -> Round(false) })
+        assertEquals((0..4).map { "long-$it" }, savedIds(manager, "longTerm"))
+        assertEquals((0..16).map { "short-$it" }, savedIds(manager, "shortTerm"))
+        manager.tick()
+        assertEquals("short-0", manager.queue().current()?.id())
+        assertEquals((0..4).map { "long-$it" }, manager.queue().longItems().map { it.id() })
+        assertFalse(manager.enqueueTask(Round(), "extra-short", "extra-short", JsonObject(), QueueKind.SHORT, false, null).ok)
+        assertFalse(manager.enqueueTask(Round(), "extra-long", "extra-long", JsonObject(), QueueKind.LONG, false, null).ok)
+    }
+
+    @Test
+    fun `restore long only overflow retains every entry and can start its head`() {
+        val manager = MaidTaskManager(null, restoreDriver)
+        assertEquals(5, manager.loadFromTag(savedQueue(5, 0)) { _, _, _, _ -> Round(false) })
+        assertEquals((0..4).map { "long-$it" }, savedIds(manager, "longTerm"))
+        manager.tick()
+        assertEquals("long-0", manager.queue().current()?.id())
+        assertEquals((1..4).map { "long-$it" }, manager.queue().longItems().map { it.id() })
+        assertFalse(manager.enqueueTask(Round(), "extra-long", "extra-long", JsonObject(), QueueKind.LONG, false, null).ok)
+    }
+
+    @Test
+    fun `restore legacy queues without overflow still schedules short first`() {
+        val manager = MaidTaskManager(null, restoreDriver)
+        assertEquals(3, manager.loadFromTag(savedQueue(2, 1)) { _, _, _, _ -> Round(false) })
+        assertNull(manager.queue().current())
+        assertEquals(listOf("long-0", "long-1"), savedIds(manager, "longTerm"))
+        manager.tick()
+        assertEquals("short-0", manager.queue().current()?.id())
+    }
+
+    @Test
+    fun `restore legacy long only queue still starts its head`() {
+        val manager = MaidTaskManager(null, restoreDriver)
+        val saved = savedQueue(2, 0).apply { putInt("version", 1) }
+        assertEquals(2, manager.loadFromTag(saved) { _, _, _, _ -> Round(false) })
+        assertNull(manager.queue().current())
+        manager.tick()
+        assertEquals("long-0", manager.queue().current()?.id())
+        assertEquals(listOf("long-1"), manager.queue().longItems().map { it.id() })
+    }
+
+    @Test
+    fun `malformed saved overflow is bounded independently for both queues`() {
+        val manager = MaidTaskManager(null, restoreDriver)
+        assertEquals(22, manager.loadFromTag(savedQueue(6, 18)) { _, _, _, _ -> Round(false) })
+        assertEquals((0..4).map { "long-$it" }, savedIds(manager, "longTerm"))
+        assertEquals((0..16).map { "short-$it" }, savedIds(manager, "shortTerm"))
+        assertFalse(manager.hasRuntimeTask("long-5"))
+        assertFalse(manager.hasRuntimeTask("short-17"))
+        manager.tick()
+        assertEquals("short-0", manager.queue().current()?.id())
     }
 
     @Test
